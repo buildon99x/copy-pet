@@ -498,6 +498,13 @@ impl Pet {
         if self.clips.add_image(image, source) { self.copy_feedback(badge); }
     }
 
+    #[cfg(all(windows, not(feature = "portable")))]
+    pub(crate) fn on_copy_prepared_image(&mut self, image: crate::clip_image::PreparedImage, source: Option<String>, badge: Option<Badge>) {
+        if !self.st.clip_capture || source.as_deref().is_some_and(|name| self.st.excludes(name)) { return; }
+        let badge = badge.unwrap_or_else(|| Badge::from_source(source.as_deref()));
+        if self.clips.add_prepared_image(image, source) { self.copy_feedback(badge); }
+    }
+
     fn copy_feedback(&mut self, badge: Badge) {
         self.sleep = 0.0;
         if self.st.window_level != 2 {
@@ -833,6 +840,7 @@ impl Pet {
                 self.panel.focus_id(&self.clips, id);
             }
             PanelAction::Delete(id) => {
+                self.capture_epoch.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
                 self.panel.queue.retain(|clip| clip.id != id);
                 if self.clips.delete(id) {
                     self.panel.refresh(&self.clips);
@@ -843,6 +851,7 @@ impl Pet {
                 self.toast_msg(Msg::ToastClearConfirm, 2.6);
             }
             PanelAction::Clear => {
+                self.capture_epoch.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
                 self.panel.queue.retain(|clip| clip.pinned);
                 let n = self.clips.clear_unpinned();
                 if n > 0 {
@@ -1877,6 +1886,9 @@ impl Pet {
         match action {
             MenuAction::SetRetention(days) => {
                 if [0, 1, 7, 30].contains(&days) {
+                    if self.st.retention_days != days {
+                        self.capture_epoch.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+                    }
                     self.st.retention_days = days;
                     self.expire_queue();
                     Self::expire_history(&mut self.clips, days);

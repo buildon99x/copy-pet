@@ -128,8 +128,17 @@ unsafe fn send_keys(events: &[(u16, KEYBD_EVENT_FLAGS)]) {
     let inputs: Vec<INPUT> = events.iter().map(|&(key, flags)| {
         let mut input: INPUT = std::mem::zeroed();
         input.r#type = INPUT_KEYBOARD;
-        input.Anonymous.ki.wVk = key;
-        input.Anonymous.ki.dwFlags = flags;
+        // Preserve physical E0 navigation even if this layout's map returns
+        // only 0x4d/0x47. Keypad Right/Home otherwise interact with NumLock and
+        // synthesize Shift transitions instead of selecting the requested text.
+        let scan = MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX);
+        assert_ne!(scan, 0, "no physical scan code for {key:#x}");
+        input.Anonymous.ki.wScan = (scan & 0xff) as u16;
+        let extended = matches!(key, VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN
+            | VK_PRIOR | VK_NEXT | VK_INSERT | VK_DELETE | VK_APPS)
+            || scan & 0xff00 == 0xe000;
+        input.Anonymous.ki.dwFlags = flags | KEYEVENTF_SCANCODE
+            | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
         input
     }).collect();
     assert_eq!(SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32), inputs.len() as u32);
@@ -142,23 +151,47 @@ unsafe fn select_first_line_range(dialog: HWND, edit: HWND, start: u16, end: u16
     assert_eq!(GetForegroundWindow(), dialog);
     assert_eq!(gui.hwndFocus, edit);
     let tap = |key| [(key, 0), (key, KEYEVENTF_KEYUP)];
-    let mut events = vec![(VK_CONTROL, 0)];
-    events.extend(tap(VK_HOME));
-    events.push((VK_CONTROL, KEYEVENTF_KEYUP));
+    let wait_range = |start, end| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut gui: GUITHREADINFO = std::mem::zeroed();
+            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            assert_ne!(GetGUIThreadInfo(GetWindowThreadProcessId(dialog, null_mut()), &mut gui), 0);
+            assert_eq!((GetForegroundWindow(), gui.hwndFocus), (dialog, edit));
+            // EM_GETSEL observes the actual receiving EDIT; never force its range.
+            let range = send(edit, 0x00b0, 0, 0);
+            let actual = (range as u16, (range >> 16) as u16);
+            if actual == (start, end) { break; }
+            assert!(Instant::now() < deadline, "preview selection expected {start}..{end}, observed {actual:?}, foreground={:?}", GetForegroundWindow());
+            thread::sleep(Duration::from_millis(15));
+        }
+    };
+    send_keys(&[(VK_CONTROL, 0), (VK_HOME, 0), (VK_HOME, KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]);
+    wait_range(0, 0);
+    let mut events = Vec::new();
     for _ in 0..start { events.extend(tap(VK_RIGHT)); }
-    events.push((VK_SHIFT, 0));
-    for _ in start..end { events.extend(tap(VK_RIGHT)); }
-    events.push((VK_SHIFT, KEYEVENTF_KEYUP));
-    send_keys(&events);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        // EM_GETSEL packs these short offsets when both pointers are NULL.
-        let range = send(edit, 0x00b0, 0, 0);
-        let actual = (range as u16, (range >> 16) as u16);
-        if actual == (start, end) { break; }
-        assert!(Instant::now() < deadline, "preview selection expected {start}..{end}, observed {actual:?}, foreground={:?}", GetForegroundWindow());
-        thread::sleep(Duration::from_millis(15));
+    if !events.is_empty() { send_keys(&events); }
+    wait_range(start, start);
+    // Acknowledge each physical input phase before changing modifiers. The
+    // exact selection assertion remains on the receiving EDIT, not the driver.
+    struct ReleaseShift;
+    impl Drop for ReleaseShift {
+        fn drop(&mut self) {
+            unsafe {
+                let mut up: INPUT = std::mem::zeroed();
+                up.r#type = INPUT_KEYBOARD;
+                up.Anonymous.ki.wScan = 0x2a; // left Shift, matching MapVirtualKeyW(VK_SHIFT)
+                up.Anonymous.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
     }
+    let _release = ReleaseShift;
+    send_keys(&[(VK_SHIFT, 0)]);
+    events.clear();
+    for _ in start..end { events.extend(tap(VK_RIGHT)); }
+    if !events.is_empty() { send_keys(&events); }
+    wait_range(start, end);
 }
 
 fn preview_sample() -> String {
@@ -325,10 +358,11 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
     assert_ne!(RegisterClassW(&wc), 0);
     let editor = |x| {
         let frame = CreateWindowExW(
-            0, class.as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW,
+            WS_EX_TOPMOST, class.as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW,
             x, 60, 200, 100, null_mut(), null_mut(), module, std::ptr::null(),
         );
         assert!(!frame.is_null());
+        assert_ne!(GetWindowLongW(frame, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
         let edit_class: Vec<u16> = "EDIT".encode_utf16().chain(Some(0)).collect();
         let edit = CreateWindowExW(
             0, edit_class.as_ptr(), std::ptr::null(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32,
@@ -354,10 +388,14 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
     };
     let mut runner_terminal = RunnerTerminal::default();
     let mut focus = |label: &str, frame: HWND, edit: HWND| {
-        // A visible frame shown without activation can still be behind other
-        // runner windows. Raise just this fixture frame for its physical click.
+        // Establish the topmost band at creation. On the shared test desktop,
+        // later background promotion sometimes reported success without the
+        // requested band; verify actual state rather than just the return code.
+        // Raise only our already-topmost fixture before its physical click.
         let placement = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         assert_ne!(SetWindowPos(frame, HWND_TOPMOST, 0, 0, 0, 0, placement | SWP_SHOWWINDOW), 0);
+        assert_ne!(GetWindowLongW(frame, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0,
+            "fixture editor {label} must enter the topmost band before its physical click");
         let deadline = Instant::now() + Duration::from_secs(10);
         let pt = loop {
             pump();
@@ -689,5 +727,79 @@ fn live_preview_closes_and_refuses_copy_at_the_retention_deadline() {
         );
         PostMessageW(main, WM_CLOSE, 0, 0);
         assert!(wait("expiring app exit", || expiring.child.try_wait().unwrap()).success());
+    }
+}
+
+#[test]
+fn large_image_capture_keeps_the_desktop_message_loop_responsive() {
+    let Some(_desktop) = desktop_session() else { return; };
+    let mut pixels = tiny_skia::Pixmap::new(2048, 1536).unwrap();
+    let mut random = 0x12345678u32;
+    for pixel in pixels.data_mut().chunks_exact_mut(4) {
+        for channel in &mut pixel[..3] {
+            random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+            *channel = (random & 63) as u8 * 4;
+        }
+        pixel[3] = 255;
+    }
+    let png = pixels.encode_png().unwrap();
+    assert!(png.len() <= clipcat::clip_image::MAX_IMAGE_BYTES);
+    let mut fixture = launch(Vec::new());
+    unsafe {
+        let main = main_window(&mut fixture);
+        let cpu_ms = || {
+            use std::os::windows::io::AsRawHandle;
+            let mut times: [FILETIME; 4] = std::mem::zeroed();
+            assert_ne!(windows_sys::Win32::System::Threading::GetProcessTimes(
+                fixture.child.as_raw_handle() as _, &mut times[0], &mut times[1], &mut times[2], &mut times[3]), 0);
+            times[2..].iter().map(|t| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 10_000.0).sum::<f64>()
+        };
+        let initial_cpu = cpu_ms();
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let owner = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
+            HWND_MESSAGE, null_mut(), null_mut(), std::ptr::null());
+        assert!(!owner.is_null());
+        let atom_name: Vec<u16> = "PNG".encode_utf16().chain(Some(0)).collect();
+        let atom = RegisterClipboardFormatW(atom_name.as_ptr());
+        let data = GlobalAlloc(GMEM_MOVEABLE, png.len());
+        assert!(!data.is_null());
+        let ptr = GlobalLock(data);
+        assert!(!ptr.is_null());
+        std::ptr::copy_nonoverlapping(png.as_ptr(), ptr.cast(), png.len());
+        GlobalUnlock(data);
+        wait("performance fixture clipboard lock", || (OpenClipboard(owner) != 0).then_some(()));
+        assert_ne!(EmptyClipboard(), 0);
+        assert!(!SetClipboardData(atom, data).is_null());
+        assert_ne!(CloseClipboard(), 0);
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut missed = 0;
+        let mut max_ms = 0.0f64;
+        while Instant::now() < until {
+            let began = Instant::now();
+            let mut result = 0;
+            let responded = SendMessageTimeoutW(main, WM_NULL, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &mut result) != 0;
+            max_ms = max_ms.max(began.elapsed().as_secs_f64() * 1000.0);
+            missed += usize::from(!responded);
+            thread::sleep(Duration::from_millis(5));
+        }
+        wait("large image persisted", || {
+            send(main, WM_QUERYENDSESSION, 0, 0);
+            let data: serde_json::Value = serde_json::from_slice(&fs::read(fixture.dir.join("clips.json")).ok()?).ok()?;
+            data["clips"].as_array()?.iter().any(|c| c["image"]["width"] == 2048 && c["image"]["height"] == 1536).then_some(())
+        });
+        let used_cpu_ms = cpu_ms() - initial_cpu;
+        println!("large image heartbeat: max_ms={max_ms:.2}, missed_100ms={missed}, process_cpu_ms={used_cpu_ms:.2}");
+        if let Some(dir) = std::env::var_os("CLIPCAT_PERF_EVIDENCE") {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(PathBuf::from(dir).join("large-image-capture.json"),
+                json!({"width":2048,"height":1536,"ui_reply_budget_ms":100,
+                    "max_ui_reply_ms":max_ms,"missed_replies":missed,"process_cpu_ms":used_cpu_ms,
+                    "observation_seconds":2}).to_string()).unwrap();
+        }
+        DestroyWindow(owner);
+        PostMessageW(main, WM_CLOSE, 0, 0);
+        assert!(wait("performance app exit", || fixture.child.try_wait().unwrap()).success());
+        assert_eq!(missed, 0, "large image conversion blocked the actual UI message loop; max={max_ms:.2}ms");
     }
 }

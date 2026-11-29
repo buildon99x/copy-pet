@@ -4,7 +4,7 @@
 //! when the user picks a clip from the panel. Persisted as JSON next to
 //! `state.json`. Everything stays local — there is no network code.
 
-use crate::clip_image::ClipImage;
+use crate::clip_image::{ClipImage, PreparedImage};
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::collections::VecDeque;
@@ -64,7 +64,7 @@ impl RichFormats {
     }
 
     /// Total encoded size, for the [`MAX_RICH`] cap.
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         self.html.as_ref().map_or(0, String::len) + self.rtf_b64.as_ref().map_or(0, String::len)
     }
 }
@@ -126,16 +126,16 @@ pub fn b64_encode(data: &[u8]) -> String {
 /// Inverse of [`b64_encode`]. Ignores whitespace and `=` padding; returns
 /// `None` on any non-base64 byte. Accepts both padded and unpadded input.
 pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => u32::from(c - b'A'),
-            b'a'..=b'z' => u32::from(c - b'a') + 26,
-            b'0'..=b'9' => u32::from(c - b'0') + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        })
+    // Image payloads contain millions of mixed-case digits. A lookup avoids
+    // an unpredictable range-match branch for every byte without changing
+    // the legacy whitespace/padding acceptance rules.
+    const fn table() -> [u8; 256] {
+        let mut values = [255; 256];
+        let mut i = 0;
+        while i < B64.len() { values[B64[i] as usize] = i as u8; i += 1; }
+        values
     }
+    const VALUES: [u8; 256] = table();
     let bytes: Vec<u8> = s.bytes().filter(|&b| !b.is_ascii_whitespace() && b != b'=').collect();
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     for chunk in bytes.chunks(4) {
@@ -144,7 +144,9 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
         }
         let mut n = 0u32;
         for &c in chunk {
-            n = (n << 6) | val(c)?;
+            let value = VALUES[c as usize];
+            if value == 255 { return None; }
+            n = (n << 6) | u32::from(value);
         }
         let bits = chunk.len() * 6;
         n <<= 24 - bits;
@@ -353,7 +355,10 @@ impl ClipStore {
             }
             if let Some(image) = &c.image {
                 image_bytes = image_bytes.saturating_add(image.png_b64.len());
-                image_bytes <= MAX_STORED_IMAGES && image.pixmap().is_some()
+                if image_bytes > MAX_STORED_IMAGES { return false; }
+                let Some(pixels) = image.pixmap() else { return false };
+                c.thumbnail = OnceCell::from(crate::clip_image::thumbnail_pixels(&pixels));
+                true
             } else {
                 !c.text.trim().is_empty() && c.text.len() <= MAX_TEXT
             }
@@ -423,15 +428,22 @@ impl ClipStore {
         source: Option<String>,
         formats: Option<RichFormats>,
     ) -> bool {
-        self.add_content(text, source, formats, None)
+        self.add_content(text, source, formats, None, OnceCell::new())
     }
 
     pub fn add_image(&mut self, image: ClipImage, source: Option<String>) -> bool {
-        if image.pixmap().is_none() { return false; }
-        self.add_content(String::new(), source, None, Some(image))
+        let Some(image) = PreparedImage::from_image(image) else { return false };
+        self.add_prepared_image(image, source)
     }
 
-    fn add_content(&mut self, text: String, source: Option<String>, formats: Option<RichFormats>, image: Option<ClipImage>) -> bool {
+    pub(crate) fn add_prepared_image(&mut self, image: PreparedImage, source: Option<String>) -> bool {
+        let (image, thumbnail) = image.into_parts();
+        // Cache even a failed tiny-thumbnail allocation. Never retry a full
+        // image decode on the UI thread for an already-prepared capture.
+        self.add_content(String::new(), source, None, Some(image), OnceCell::from(thumbnail))
+    }
+
+    fn add_content(&mut self, text: String, source: Option<String>, formats: Option<RichFormats>, image: Option<ClipImage>, thumbnail: OnceCell<Option<tiny_skia::Pixmap>>) -> bool {
         if image.is_none() && (text.trim().is_empty() || text.len() > MAX_TEXT) {
             return false;
         }
@@ -455,6 +467,7 @@ impl ClipStore {
             clip.image_generation = self.version + 1;
             clip.source = source.or(clip.source);
             clip.formats = formats.or(clip.formats);
+            if let Some(thumbnail) = thumbnail.into_inner() { let _ = clip.thumbnail.set(thumbnail); }
             self.items.insert(0, clip);
         } else {
             let clip = Clip {
@@ -468,7 +481,7 @@ impl ClipStore {
                 image,
                 ocr_text: None,
                 image_generation: self.version + 1,
-                thumbnail: OnceCell::new(),
+                thumbnail,
                 flat: OnceCell::new(),
             };
             self.next_id += 1;
@@ -737,6 +750,23 @@ mod tests {
             s.add_copy(t.to_string(), None);
         }
         s
+    }
+
+    #[test]
+    fn prepared_images_keep_canonical_identity_and_render_ready_thumbnail() {
+        let mut pixels = tiny_skia::Pixmap::new(120, 90).unwrap();
+        pixels.fill(tiny_skia::Color::from_rgba8(20, 50, 80, 255));
+        let png = pixels.encode_png().unwrap();
+        let expected = ClipImage::from_png(&png).unwrap();
+        let mut store = ClipStore::default();
+        assert!(store.add_prepared_image(PreparedImage::from_png(&png).unwrap(), Some("Synthetic".into())));
+        let row = &store.items[0];
+        assert_eq!(row.image.as_ref(), Some(&expected));
+        let thumbnail = row.thumbnail.get().expect("thumbnail must be prepared before UI presentation").as_ref().unwrap();
+        assert_eq!(thumbnail.data(), expected.thumbnail().unwrap().data());
+        assert!(store.add_image(expected.clone(), None));
+        assert_eq!(store.len(), 1, "prepared and public insertions share image identity");
+        assert!(PreparedImage::from_png(b"invalid PNG").is_none());
     }
 
     #[test]

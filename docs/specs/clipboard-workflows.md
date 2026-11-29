@@ -112,5 +112,32 @@ The native Windows desktop tests open synthetic editor and ClipCat windows and
 write to the session clipboard. Hosted Windows CI runs them automatically. To
 run them locally, use a dedicated interactive Windows session with no ClipCat
 instance, set `CLIPCAT_TEST_DESKTOP=1`, then run `cargo test --locked --release`.
+For Computer Use, set `CLIPCAT_TEST_WINDOW_DISCOVERY=1` and `CLIPCAT_CONFIG_DIR`
+to an isolated test directory before launching the native executable. The cat and
+flyout use `WS_EX_APPWINDOW` instead of `WS_EX_TOOLWINDOW` so window inventory
+can discover them. This opt-in adds taskbar visibility without changing the
+production activation, rendering, clipboard or paste logic. Ordinary launches
+retain tool-window behavior. Use synthetic clipboard data in this session.
+`CLIPCAT_TEST_DESKTOP` alone does not change window styles in automated tests.
+
+Native Windows image capture copies bounded available PNG/DIBV5/DIB candidates
+under the clipboard lock, then closes it before normalization, thumbnail creation
+and source icon extraction. One FIFO worker prepares accepted text and image
+captures in order. At most eight captures reserve 192 MiB in aggregate, including
+raw formats and conservative allowances for canonical output, thumbnails and
+metadata. Reservations precede large buffer copies and survive until delivery.
+The single active decoder has additional bounded scratch memory under the
+16-megapixel limit. Saturation retries the latest clipboard generation on a UI
+tick; intermediate copies not yet accepted may be coalesced. A generation that
+changed before acquisition is never marked observed. Accepted copies survive
+later ordinary clipboard changes, but pause, source exclusion, explicit deletion,
+clear and retention changes revoke late results. Ordinary quit drains accepted
+work while continuing to pump window messages. Clipboard-owner delayed rendering
+still happens inside the Windows clipboard read and can wait on that external
+application; the worker does not promise a timeout for an unresponsive owner.
+
+Both native context menus expose the existing localized, checked Paste on select
+setting. It governs selection in the embedded panel. The hotkey flyout retains
+its immediate-paste contract regardless of that setting.
 The CI language fixture saves the input PNG, recognized text, selected system
 fonts, installed recognizers and profile-language evidence for English and Korean.

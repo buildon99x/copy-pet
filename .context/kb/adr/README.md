@@ -32,3 +32,4 @@ rather than rewrite.
 | [0023](0023-production-release-promotion.md) | main development and verified published-release promotion to production | Accepted |
 | [0024](0024-selected-illustrated-brand-icon.md) | User-selected illustrated app icon with code-owned native packaging | Accepted |
 | [0025](0025-local-windows-ocr.md) | Explicit local Windows image recognition in a bounded worker | Accepted |
+| [0026](0026-bounded-windows-capture-preparation.md) | Prepare native clipboard images off-thread with FIFO, byte reservations and privacy revocation | Accepted |

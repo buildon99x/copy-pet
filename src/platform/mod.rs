@@ -13,6 +13,8 @@
 #[cfg(all(windows, not(feature = "portable")))]
 mod windows;
 #[cfg(all(windows, not(feature = "portable")))]
+mod win_capture;
+#[cfg(all(windows, not(feature = "portable")))]
 pub use windows::run;
 
 #[cfg(any(not(windows), feature = "portable"))]

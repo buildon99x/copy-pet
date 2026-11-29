@@ -131,7 +131,7 @@ pub(super) struct ClipboardIdentity {
 
 impl ClipboardIdentity {
     /// SAFETY: the caller holds the clipboard open across both observations.
-    unsafe fn current_open() -> Self {
+    pub(super) unsafe fn current_open() -> Self {
         Self { owner: GetClipboardOwner() as usize, generation: GetClipboardSequenceNumber() }
     }
 

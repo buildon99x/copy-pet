@@ -21,6 +21,10 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 - Queue up to 16 clipboard items, reorder them, and paste them one at a time with Ctrl+Alt+J. Replay the previous item or combine text entries with newlines.
 - Exclude future clipboard captures by application and automatically remove unpinned clips after 1, 7 or 30 days. Windows and macOS also skip supported confidential clipboard markers.
 
+### Fixed
+- Restore the Windows tray and cat menu's checked Paste on select setting for the embedded clipboard panel.
+- Keep Windows responsive while preparing large clipboard images and their thumbnails, and avoid repeated image decoding when opening history or pasting images.
+
 ## [2.5.4] - 2026-11-04
 
 ### Changed

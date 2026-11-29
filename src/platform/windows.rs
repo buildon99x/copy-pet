@@ -70,6 +70,7 @@ const CMD_ABOUT: usize = 14;
 const CMD_EXIT: usize = 15;
 const CMD_PANEL: usize = 16;
 const CMD_QUEUE: usize = 56;
+const CMD_PASTEONSELECT: usize = 57;
 const CMD_CAPTURE: usize = 17;
 const CMD_UPDATE: usize = 18;
 const CMD_AUTOUPDATE: usize = 19;
@@ -107,6 +108,8 @@ struct App {
     suppress_clip: Option<super::win_privacy::ClipboardIdentity>,
     observed_clip: Option<super::win_privacy::ClipboardIdentity>,
     retry_capture: Option<(u32, u64)>,
+    capture_worker: super::win_capture::Worker,
+    close_requested: bool,
     // interaction
     mouse_down: bool,
     drag_moved: bool,
@@ -143,10 +146,6 @@ struct App {
     /// A flyout header-move drag is in progress (moves the flyout window
     /// itself, not the card offset — the flyout position is ephemeral).
     fly_move: bool,
-    /// Source-app icon cache keyed by exe path, so repeated copies from the
-    /// same app (the common case) don't re-extract the icon from disk every
-    /// `WM_CLIPBOARDUPDATE`. `None` caches a prior extraction failure too.
-    icon_cache: std::collections::HashMap<String, Option<(u32, Vec<u8>)>>,
 }
 
 thread_local! {
@@ -363,6 +362,7 @@ impl App {
 
     /// One frame. Returns true when a completed update requires a relaunch.
     fn tick(&mut self) -> bool {
+        self.poll_captures();
         self.poll_ocr();
         let redraw = self.pet.advance();
 
@@ -401,6 +401,25 @@ impl App {
             self.flyout_blit(None);
         }
         false
+    }
+
+    fn poll_captures(&mut self) {
+        use super::win_capture::Content;
+        // Bound UI work per tick even when a burst finishes together. FIFO
+        // snapshots remain valid after later clipboard changes, but not after
+        // explicit privacy/history invalidation or their retention deadline.
+        for _ in 0..8 {
+            let Some(result) = self.capture_worker.poll() else { break };
+            let days = self.pet.st.retention_days;
+            if result.epoch != self.pet.capture_epoch.load(std::sync::atomic::Ordering::Acquire)
+                || !self.pet.st.clip_capture
+                || (days > 0 && result.observed_at < crate::clipboard::now_ts().saturating_sub(u64::from(days) * 86_400))
+            { continue; }
+            match result.content {
+                Content::Text(text, rich) => self.pet.on_copy_rich(text, result.source, Some(result.badge), rich),
+                Content::Image(image) => self.pet.on_copy_prepared_image(image, result.source, Some(result.badge)),
+            }
+        }
     }
 
     // ---- surface / blit ----------------------------------------------------
@@ -969,24 +988,36 @@ fn poll_capture_lock<T>(request: (u32, u64), open: impl FnOnce() -> bool,
 
 /// SAFETY: the caller opened the clipboard on this thread. This function
 /// closes it before returning. Clipboard-owned handles are never freed here.
-unsafe fn read_open_clipboard_content(skip_open: impl FnOnce() -> bool) -> Option<CapturedClip> {
+unsafe fn read_open_clipboard_snapshot(expected: Option<u32>, skip_open: impl FnOnce() -> bool,
+    reserve: impl FnOnce(usize) -> bool) -> (Option<super::win_privacy::ClipboardIdentity>, Option<super::win_capture::Snapshot>) {
+    use super::win_capture::{ImageBytes, Snapshot};
+    // A notification can become stale before acquisition. Never acknowledge
+    // unread content belonging to the newer writer.
+    if expected.is_some_and(|seq| seq != GetClipboardSequenceNumber()) {
+        CloseClipboard();
+        return (None, None);
+    }
+    let mut capacity_busy = false;
+    let content = (|| {
     let (cf_html, cf_rtf) = clip_atoms();
     if skip_open() || super::win_privacy::marked_open() {
-        CloseClipboard();
         return None;
     }
-    let image = read_blob_open(png_atom(), MAX_IMAGE_BYTES)
-        .and_then(|b| ClipImage::from_png(&b))
-        .or_else(|| {
-            read_blob_open(17, 64 * 1024 * 1024 + 4096).and_then(|b| ClipImage::from_dib(&b))
-        })
-        .or_else(|| {
-            read_blob_open(8, 64 * 1024 * 1024 + 4096).and_then(|b| ClipImage::from_dib(&b))
-        });
-    if let Some(image) = image {
-        CloseClipboard();
-        return Some(CapturedClip::Image(image));
-    }
+    // Resolve sizes first, under the same clipboard lock. Saturation must not
+    // repeatedly allocate/copy large blobs on every UI retry.
+    let blobs: Vec<_> = [(png_atom(), MAX_IMAGE_BYTES), (17, 64 * 1024 * 1024 + 4096),
+        (8, 64 * 1024 * 1024 + 4096)].into_iter()
+        .filter_map(|(format, limit)| blob_handle_open(format, limit).map(|(handle, size)| (format, handle, size)))
+        .collect();
+    let bytes = blobs.iter().map(|(_, _, size)| size).sum::<usize>()
+        + super::win_capture::TEXT_ALLOWANCE
+        + if blobs.is_empty() { 0 } else { super::win_capture::IMAGE_OUTPUT_ALLOWANCE };
+    if !reserve(bytes) { capacity_busy = true; return None; }
+    let images = blobs.into_iter().filter_map(|(format, handle, size)| {
+        copy_blob_open(handle, size).map(|bytes| if format == png_atom() {
+            ImageBytes::Png(bytes)
+        } else { ImageBytes::Dib(bytes) })
+    }).collect::<Vec<_>>();
     let text = read_unicode_open();
     let formats = text.as_ref().and_then(|_| {
         let html = read_format_bytes(cf_html).and_then(|b| String::from_utf8(b).ok());
@@ -994,10 +1025,25 @@ unsafe fn read_open_clipboard_content(skip_open: impl FnOnce() -> bool) -> Optio
         let f = RichFormats { html, rtf_b64 };
         (!f.is_empty()).then_some(f)
     });
+    if images.is_empty() && text.is_none() { return None; }
+    Some(Snapshot { images, text: text.map(|t| (t, formats)) })
+    })();
+    // Delayed format materialization can itself advance the sequence. Commit
+    // the finalized identity under the same lock, never a later foreground.
+    let identity = super::win_privacy::ClipboardIdentity::current_open();
     CloseClipboard();
-    text.map(|t| CapturedClip::Text(t, formats))
+    ((!capacity_busy).then_some(identity), content)
 }
 
+#[cfg(test)]
+unsafe fn read_open_clipboard_content(skip_open: impl FnOnce() -> bool) -> Option<CapturedClip> {
+    read_open_clipboard_snapshot(None, skip_open, |_| true).1?.decode().map(|content| match content {
+        super::win_capture::Content::Text(text, rich) => CapturedClip::Text(text, rich),
+        super::win_capture::Content::Image(image) => CapturedClip::Image(image.into_parts().0),
+    })
+}
+
+#[cfg(test)]
 enum CapturedClip {
     Text(String, Option<RichFormats>),
     Image(ClipImage),
@@ -1010,12 +1056,16 @@ fn png_atom() -> u32 {
 
 /// SAFETY: clipboard is open; GlobalSize bounds the copy and handles remain
 /// owned by Windows. Binary payloads must not be NUL-trimmed.
-unsafe fn read_blob_open(format: u32, limit: usize) -> Option<Vec<u8>> {
-    if format == 0 { return None; }
+unsafe fn blob_handle_open(format: u32, limit: usize) -> Option<(windows_sys::Win32::Foundation::HANDLE, usize)> {
+    if format == 0 || windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(format) == 0 { return None; }
     let handle = GetClipboardData(format);
     if handle.is_null() { return None; }
     let size = GlobalSize(handle);
     if size == 0 || size > limit { return None; }
+    Some((handle, size))
+}
+
+unsafe fn copy_blob_open(handle: windows_sys::Win32::Foundation::HANDLE, size: usize) -> Option<Vec<u8>> {
     let ptr = GlobalLock(handle) as *const u8;
     if ptr.is_null() { return None; }
     let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
@@ -1053,29 +1103,19 @@ unsafe fn set_clipboard_rich(
     super::win_privacy::write_text(hwnd, text, if plain_only { None } else { formats })
 }
 
-impl App {
-    /// Identifies the app that owns the clipboard (falling back to the
-    /// foreground window): short name + a fish badge with its real icon
-    /// (cached by exe path — see `icon_cache`).
-    unsafe fn clipboard_source(&mut self) -> (Option<String>, Option<Badge>) {
-        clipboard_source_at(&mut self.icon_cache)
-    }
-}
-
-unsafe fn clipboard_source_at(
+pub(super) unsafe fn badge_for_source(
     icon_cache: &mut std::collections::HashMap<String, Option<(u32, Vec<u8>)>>,
-) -> (Option<String>, Option<Badge>) {
-    let Some(path) = super::win_privacy::owner_path() else { return (None, None); };
-    let name = super::win_privacy::app_name(&path);
-
-    let mut badge = Badge::from_source(name.as_deref());
+    path: Option<&str>, source: Option<&str>,
+) -> Badge {
+    let mut badge = Badge::from_source(source);
+    let Some(path) = path else { return badge };
     let icon = icon_cache
-        .entry(path.clone())
-        .or_insert_with(|| extract_icon_rgba(&path));
+        .entry(path.to_owned())
+        .or_insert_with(|| extract_icon_rgba(path));
     if let Some((size, rgba)) = icon {
         badge.set_icon_rgba(*size, rgba);
     }
-    (name, Some(badge))
+    badge
 }
 
 /// Extracts the exe's small icon as straight-alpha RGBA pixels.
@@ -1444,6 +1484,7 @@ struct MenuSnapshot {
     lang: Lang,
     capture: bool,
     autoclose: bool,
+    paste_on_select: bool,
     panel_open: bool,
     hotkey_label: String,
     auto_update: bool,
@@ -1464,7 +1505,7 @@ unsafe fn radio_submenu(menu: HMENU, lang: Lang, items: &[Msg], selected: usize,
     AppendMenuW(menu, MF_POPUP, sub as usize, wz(t(lang, label)).as_ptr());
 }
 
-unsafe fn show_menu(hwnd: HWND, ms: &MenuSnapshot) -> usize {
+unsafe fn create_context_menu(ms: &MenuSnapshot) -> HMENU {
     let menu = CreatePopupMenu();
     let lang = ms.lang;
 
@@ -1499,6 +1540,12 @@ unsafe fn show_menu(hwnd: HWND, ms: &MenuSnapshot) -> usize {
         MF_STRING | chk(ms.autoclose),
         CMD_AUTOCLOSE,
         wz(t(lang, Msg::MenuAutoClose)).as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | chk(ms.paste_on_select),
+        CMD_PASTEONSELECT,
+        wz(t(lang, Msg::MenuPasteOnSelect)).as_ptr(),
     );
     let retention = CreatePopupMenu();
     for (i, days) in [0, 1, 7, 30].into_iter().enumerate() {
@@ -1621,6 +1668,11 @@ unsafe fn show_menu(hwnd: HWND, ms: &MenuSnapshot) -> usize {
         wz(t(lang, Msg::MenuExit)).as_ptr(),
     );
 
+    menu
+}
+
+unsafe fn show_menu(hwnd: HWND, ms: &MenuSnapshot) -> usize {
+    let menu = create_context_menu(ms);
     let pt = cursor_pos();
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
@@ -1652,6 +1704,7 @@ fn menu_snapshot() -> Option<MenuSnapshot> {
         lang: a.pet.lang(),
         capture: a.pet.st.clip_capture,
         autoclose: a.pet.st.panel_autoclose,
+        paste_on_select: a.pet.paste_on_select(),
         panel_open: a.pet.panel_open(),
         hotkey_label: a.hotkey_label.clone(),
         auto_update: a.pet.st.auto_update,
@@ -1675,7 +1728,7 @@ unsafe fn open_menu(hwnd: HWND) {
             }
             0 => {}
             CMD_EXIT => {
-                DestroyWindow(hwnd);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             CMD_ABOUT => {
                 let clips = with_app(|a| a.pet.clips.len()).unwrap_or(0);
@@ -1729,6 +1782,9 @@ unsafe fn open_menu(hwnd: HWND) {
             }
             CMD_AUTOCLOSE => {
                 with_app(|a| a.pet.toggle_panel_autoclose());
+            }
+            CMD_PASTEONSELECT => {
+                with_app(|a| a.pet.toggle_paste_on_select());
             }
             CMD_HOTKEY => {
                 with_app(|a| {
@@ -2009,29 +2065,57 @@ unsafe fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// WM_CLIPBOARDUPDATE has no payload. Resolve the owner and generation under
 /// the read lock, and retry on a tick if a competing process still holds it.
 unsafe fn capture_notification(hwnd: HWND, seq: u32, epoch: u64) {
-    let allowed = |a: &App| a.pet.st.clip_capture
-        && a.pet.capture_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
-        && GetClipboardSequenceNumber() == seq;
-    if !with_app(|a| allowed(a)).unwrap_or(false) { return; }
+    use super::{win_capture::Request, win_privacy::ClipboardIdentity};
+    let allowed = |a: &App| !a.close_requested && a.pet.st.clip_capture
+        && a.pet.capture_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch;
+    if GetClipboardSequenceNumber() != seq || !with_app(|a| allowed(a)).unwrap_or(false) { return; }
+    if !with_app(|a| a.capture_worker.has_room()).unwrap_or(false) {
+        with_app(|a| a.retry_capture = Some((seq, epoch)));
+        return;
+    }
     let mut origin = None;
+    let mut identity = None;
+    let mut permit = None;
     let skip_open = || with_app(|a| {
-        if !allowed(a) || super::win_privacy::ClipboardIdentity::skip_notification(
-            &mut a.observed_clip, &mut a.suppress_clip) { return true; }
-        let (source, badge) = a.clipboard_source();
+        if !allowed(a) { return true; }
+        let current = ClipboardIdentity::current_open();
+        if a.observed_clip == Some(current) || a.suppress_clip == Some(current) {
+            return ClipboardIdentity::skip_notification(&mut a.observed_clip, &mut a.suppress_clip);
+        }
+        let path = super::win_privacy::owner_path();
+        let source = path.as_deref().and_then(super::win_privacy::app_name);
         if source.as_deref().is_some_and(|s| a.pet.st.excludes(s)) { return true; }
-        origin = Some((source, badge));
+        origin = Some((source, path));
         false
     }).unwrap_or(true);
     let (retry, content) = poll_capture_lock((seq, epoch), || OpenClipboard(hwnd) != 0,
-        || read_open_clipboard_content(skip_open));
+        || {
+            let (observed, snapshot) = read_open_clipboard_snapshot(Some(seq), skip_open, |bytes| {
+                permit = with_app(|a| a.capture_worker.reserve(bytes)).flatten();
+                permit.is_some()
+            });
+            identity = observed;
+            snapshot
+        });
     with_app(|a| {
         if !allowed(a) { return; }
         a.retry_capture = retry;
-        if let (Some((source, badge)), Some(content)) = (origin, content) {
-            match content {
-                CapturedClip::Text(text, formats) => a.pet.on_copy_rich(text, source, badge, formats),
-                CapturedClip::Image(image) => a.pet.on_copy_image(image, source, badge),
+        if identity.is_none() {
+            a.retry_capture = Some((GetClipboardSequenceNumber(), epoch));
+            return;
+        }
+        if let (Some((source, path)), Some(snapshot), Some(permit)) = (origin, content, permit) {
+            let request = Request { epoch, observed_at: crate::clipboard::now_ts(), source, path, snapshot };
+            if a.capture_worker.submit_reserved(request, permit).is_err() {
+                // Ordinary identity publication is transactional: a rejected
+                // enqueue must remain eligible for the next bounded UI tick.
+                a.retry_capture = Some((GetClipboardSequenceNumber(), epoch));
+                return;
             }
+        }
+        if identity.is_some() {
+            a.observed_clip = identity;
+            if a.suppress_clip != identity { a.suppress_clip = None; }
         }
     });
 }
@@ -2064,6 +2148,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // re-enters the wndproc and WM_DESTROY needs `with_app`
                 if with_app(|a| a.tick()).unwrap_or(false) {
                     update::restart();
+                    DestroyWindow(hwnd);
+                }
+                if with_app(|a| a.close_requested && a.capture_worker.is_idle()).unwrap_or(false) {
                     DestroyWindow(hwnd);
                 }
             }
@@ -2325,6 +2412,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             1
         }
+        WM_CLOSE => {
+            // Stop accepting new copies, but keep pumping while already
+            // accepted snapshots complete. Never join a converter on the UI
+            // thread or lose the last copied image on an ordinary Quit.
+            RemoveClipboardFormatListener(hwnd);
+            let ready = with_app(|a| {
+                a.close_requested = true;
+                a.retry_capture = None;
+                a.poll_captures();
+                a.capture_worker.is_idle()
+            }).unwrap_or(true);
+            if ready { DestroyWindow(hwnd); }
+            0
+        }
         WM_DESTROY => {
             with_app(|a| {
                 let (x, y) = a.window_pos();
@@ -2406,6 +2507,12 @@ pub fn run() {
         }
 
         SetProcessDpiAwarenessContext(-4 as _); // PER_MONITOR_AWARE_V2
+        // Computer Use enumerates ordinary app windows, excluding tool windows.
+        // Manual desktop tests use an isolated profile and opt into taskbar
+        // visibility; activation and clipboard paths remain the production ones.
+        let discoverable = std::env::var("CLIPCAT_TEST_WINDOW_DISCOVERY").as_deref() == Ok("1")
+            && std::env::var_os("CLIPCAT_CONFIG_DIR").is_some_and(|p| !p.is_empty());
+        let window_kind = if discoverable { WS_EX_APPWINDOW } else { WS_EX_TOOLWINDOW };
         crate::sound::set_player(super::windows_sound::play);
         crate::sound::init();
         if !cfg!(feature = "store") { migrate_autostart(); }
@@ -2459,7 +2566,7 @@ pub fn run() {
         y = cy;
 
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOPMOST | window_kind | WS_EX_NOACTIVATE,
             class_name.as_ptr(),
             wz("ClipCat").as_ptr(),
             WS_POPUP,
@@ -2499,7 +2606,7 @@ pub fn run() {
         // keyboard input. Positioned on the hotkey.
         let (fw, fh) = pet.flyout_size();
         let flyout_hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_LAYERED | WS_EX_TOPMOST | window_kind,
             class_name.as_ptr(),
             wz("ClipCat Clipboard").as_ptr(),
             WS_POPUP,
@@ -2517,6 +2624,7 @@ pub fn run() {
         }
         let (fly_mem_dc, fly_dib, fly_bits) = create_surface(fw, fh);
 
+        let capture_worker = super::win_capture::Worker::new(pet.capture_epoch.clone());
         let app = App {
             hwnd,
             mem_dc,
@@ -2532,6 +2640,8 @@ pub fn run() {
             suppress_clip: None,
             observed_clip: None,
             retry_capture: None,
+            capture_worker,
+            close_requested: false,
             mouse_down: false,
             drag_moved: false,
             panel_drag: false,
@@ -2552,7 +2662,6 @@ pub fn run() {
             fly_pm: tiny_skia::Pixmap::new(fw as u32, fh as u32).unwrap(),
             flyout_anchor: None,
             fly_move: false,
-            icon_cache: std::collections::HashMap::new(),
         };
 
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -2580,6 +2689,115 @@ pub fn run() {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+
+    static TEST_CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    unsafe fn open_fixture_clipboard(hwnd: HWND) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if OpenClipboard(hwnd) != 0 { return true; }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("fixture clipboard acquisition timed out; holder={:?}",
+                    windows_sys::Win32::System::DataExchange::GetOpenClipboardWindow());
+                return false;
+            }
+            Sleep(10);
+        }
+    }
+
+    #[test]
+    fn stale_or_unreserved_snapshot_does_not_acknowledge_new_clipboard_content() {
+        let _serial = TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let owner = CreateWindowExW(0, wz("STATIC").as_ptr(), null(), 0,
+                0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
+            assert!(!owner.is_null());
+            let _receipt = set_clipboard_rich(owner, "newer synthetic copy", None, false).unwrap();
+            assert!(open_fixture_clipboard(owner));
+            let sequence = GetClipboardSequenceNumber();
+            let (identity, content) = read_open_clipboard_snapshot(Some(sequence.wrapping_sub(1)),
+                || panic!("stale generation must not consume suppression or source"),
+                |_| panic!("stale generation must not allocate"));
+            assert!(identity.is_none() && content.is_none());
+            assert!(open_fixture_clipboard(owner));
+            let (identity, content) = read_open_clipboard_snapshot(Some(sequence), || false, |_| false);
+            assert!(identity.is_none() && content.is_none(), "capacity rejection must remain eligible for retry");
+            assert!(matches!(read_clipboard_content(owner, || false),
+                Some(CapturedClip::Text(text, _)) if text == "newer synthetic copy"));
+            DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn fixture_write_waits_for_a_competing_reader_without_skipping_the_write() {
+        let _serial = TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let owner = CreateWindowExW(0, wz("STATIC").as_ptr(), null(), 0,
+                0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
+            assert!(!owner.is_null());
+            let acquired = std::thread::scope(|scope| {
+                let (ready, started) = std::sync::mpsc::sync_channel(0);
+                scope.spawn(move || {
+                    let reader = CreateWindowExW(0, wz("STATIC").as_ptr(), null(), 0,
+                        0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
+                    assert!(!reader.is_null());
+                    let locked = (0..100).any(|_| {
+                        if OpenClipboard(reader) != 0 { return true; }
+                        Sleep(10);
+                        false
+                    });
+                    assert!(locked, "could not arrange competing clipboard reader");
+                    ready.send(()).unwrap();
+                    Sleep(80);
+                    assert_ne!(CloseClipboard(), 0);
+                    DestroyWindow(reader);
+                });
+                started.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                let acquired = open_fixture_clipboard(owner);
+                if acquired {
+                    // Preserve the real operation after acquisition, rather than
+                    // treating contention as permission to skip the assertion.
+                    assert_ne!(EmptyClipboard(), 0);
+                    assert!(write_format(CF_UNICODETEXT, &[b'x', 0, 0, 0]));
+                    assert_ne!(CloseClipboard(), 0);
+                }
+                acquired
+            });
+            let text_matches = acquired && matches!(read_clipboard_content(owner, || false),
+                Some(CapturedClip::Text(text, _)) if text == "x");
+            DestroyWindow(owner);
+            assert!(acquired, "fixture failed to acquire clipboard after reader released it");
+            assert!(text_matches, "the acquired fixture must perform the actual write");
+        }
+    }
+
+    #[test]
+    fn native_context_menu_exposes_localized_paste_on_select_setting() {
+        for (lang, paste_on_select) in [(Lang::En, false), (Lang::En, true), (Lang::Ko, false), (Lang::Ko, true)] {
+            let snapshot = MenuSnapshot {
+                sources: Vec::new(), retention: 0, locked: false, scale_idx: 1,
+                sound: 0, window_level: 0, autostart: false, lang, capture: true,
+                autoclose: true, paste_on_select, panel_open: false, hotkey_label: "CTRL+SHIFT+V".into(),
+                auto_update: false, update: None,
+            };
+            unsafe {
+                let menu = create_context_menu(&snapshot);
+                assert!(!menu.is_null());
+                let found = (0..GetMenuItemCount(menu)).find(|&index| {
+                    let mut text = [0u16; 256];
+                    let size = GetMenuStringW(menu, index as u32, text.as_mut_ptr(), text.len() as i32, MF_BYPOSITION);
+                    String::from_utf16_lossy(&text[..size as usize]) == t(lang, Msg::MenuPasteOnSelect)
+                });
+                let state = found.map(|index| {
+                    assert_eq!(GetMenuItemID(menu, index), CMD_PASTEONSELECT as u32);
+                    GetMenuState(menu, index as u32, MF_BYPOSITION)
+                });
+                DestroyMenu(menu);
+                assert!(found.is_some(), "native menu must expose {}", t(lang, Msg::MenuPasteOnSelect));
+                assert_eq!(state.unwrap() & MF_CHECKED != 0, paste_on_select);
+            }
+        }
+    }
 
     // Ordinary round-trip checks tolerate competing OS clipboard consumers.
     // Product notifications use the UI timer for rescheduling.
@@ -2658,7 +2876,7 @@ mod clipboard_tests {
             wc.lpszClassName = class.as_ptr();
             assert_ne!(RegisterClassExW(&wc), 0);
             let top = CreateWindowExW(
-                0,
+                WS_EX_TOPMOST,
                 class.as_ptr(),
                 wz("ClipCat test target").as_ptr(),
                 WS_OVERLAPPEDWINDOW,
@@ -2686,10 +2904,29 @@ mod clipboard_tests {
                 null(),
             );
             assert!(!top.is_null() && !edit.is_null());
-            ShowWindow(top, SW_SHOW);
-            SetForegroundWindow(top);
+            ShowWindow(top, SW_SHOWNOACTIVATE);
             pump_messages(|_| {});
-            SetFocus(edit);
+            // A background test runner does not necessarily have foreground
+            // rights. Activate only this visible synthetic EDIT with real input
+            // instead of assuming SetForegroundWindow conferred those rights.
+            let mut point = POINT { x: 20, y: 15 };
+            assert_ne!(ClientToScreen(edit, &mut point), 0);
+            assert_eq!(WindowFromPoint(point), edit, "synthetic EDIT must be unobscured before click");
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT_MOUSE, MOUSEINPUT,
+                MOUSEEVENTF_MOVE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+            let x = ((i64::from(point.x - GetSystemMetrics(SM_XVIRTUALSCREEN)) * 65535)
+                / i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1)) as i32;
+            let y = ((i64::from(point.y - GetSystemMetrics(SM_YVIRTUALSCREEN)) * 65535)
+                / i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1)) as i32;
+            let inputs = [MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+                    mi: MOUSEINPUT { dx: x, dy: y, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 }
+                },
+            });
+            assert_eq!(SendInput(3, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32), 3);
             let readiness_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
             let mut stable = 0;
             while stable < 2 {
@@ -2701,6 +2938,8 @@ mod clipboard_tests {
                 stable = if foreground == top && focused == edit { stable + 1 } else { 0 };
                 Sleep(10);
             }
+            assert_ne!(SetWindowPos(top, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), 0);
             let parent: u32 = std::env::var("CLIPCAT_SYNTHETIC_PARENT").unwrap().parse().unwrap();
             AllowSetForegroundWindow(parent);
             let tmp = dir.join("handles.tmp");
@@ -2951,6 +3190,7 @@ mod clipboard_tests {
     /// message-only window owns the clipboard without presenting test UI.
     #[test]
     fn native_clipboard_roundtrips_text_png_and_dib() {
+        let _serial = TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let hwnd = CreateWindowExW(0, wz("STATIC").as_ptr(), wz("ClipCat clipboard test").as_ptr(),
                 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
@@ -3004,7 +3244,7 @@ mod clipboard_tests {
             DestroyWindow(other);
 
             // A DIB-only producer such as a bitmap screenshot must work too.
-            assert_ne!(OpenClipboard(hwnd), 0);
+            assert!(open_fixture_clipboard(hwnd));
             assert_ne!(EmptyClipboard(), 0);
             assert!(write_format(8, &image.to_dib().unwrap()));
             CloseClipboard();
@@ -3025,7 +3265,7 @@ mod clipboard_tests {
                 ("ExcludeClipboardContentFromMonitorProcessing", 1, true),
             ] {
                 assert!(set_clipboard_rich(hwnd, "synthetic private", None, true).is_some());
-                assert_ne!(OpenClipboard(hwnd), 0);
+                assert!(open_fixture_clipboard(hwnd));
                 let atom = RegisterClipboardFormatW(wz(name).as_ptr());
                 assert!(write_format(atom, &value.to_ne_bytes()));
                 CloseClipboard();
