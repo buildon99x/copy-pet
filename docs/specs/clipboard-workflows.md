@@ -71,6 +71,27 @@ submitted the OS paste events. Applications can decline the paste. Image
 output requires Windows native. Capture pause clears all snapshots, explicit
 clear preserves pins, and source exclusion removes matching snapshots.
 
+Queue function keys and native Windows image-text function keys accept a single
+unmodified press. Holding a key does not repeatedly toggle, reorder or reset the
+queue. Ctrl/Cmd, Shift, Alt and Super combinations do not invoke these commands;
+native window behavior such as Alt+F4 remains available. Navigation and text
+editing still support repeat. The queue shows pending/total counts and marks
+retained completed entries for replay. Empty and completed queues show an
+inactive state instead of advertising an active global next-paste binding.
+Registration failure points to F7 to change the shortcut, plus Enter to paste
+on native Windows/macOS. Portable staged output still requires a working global
+queue shortcut after focusing the target.
+While a panel-initiated paste or replay awaits its destination, the footer names
+the shortcut to press there. Successful output clears this pending-target prompt
+and any earlier output failure; failed output keeps the item pending for retry.
+
+OS registration conflicts differ from application-local shortcut interception.
+Another registered global owner makes registration fail; a browser or editor's
+local binding may instead be intercepted by a successfully registered global
+shortcut. ClipCat cannot detect every application's local bindings. The panel
+hotkey menu explicitly offers a change action and shows an unavailable state
+when no preset was registered. Existing configured/default chords are preserved.
+
 ## 3. Image text
 
 Windows native first: explicit per-image local OCR action, plus an opt-in setting

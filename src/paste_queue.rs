@@ -22,6 +22,12 @@ impl PasteQueue {
         &self.entries
     }
 
+    pub fn pending_count(&self) -> usize {
+        self.entries.iter().filter(|entry| !self.is_completed(entry.id)).count()
+    }
+
+    pub fn is_completed(&self, id: u64) -> bool { self.completed.contains(&id) }
+
     pub fn toggle(&mut self, clip: &Clip) -> bool {
         if self.entries.iter().any(|entry| entry.id == clip.id) {
             self.retain(|entry| entry.id != clip.id);
@@ -123,6 +129,24 @@ mod tests {
         assert!(q.next().is_none());
         q.clear();
         assert!(q.previous().is_none());
+    }
+
+    #[test]
+    fn queue_progress_distinguishes_remaining_from_retained_completed_items() {
+        let mut q = PasteQueue::default();
+        assert_eq!(q.pending_count(), 0);
+        q.toggle(&sample(1, "one")); q.toggle(&sample(2, "two"));
+        assert_eq!(q.pending_count(), 2);
+        q.acknowledge(1, false);
+        assert_eq!(q.pending_count(), 2);
+        q.acknowledge(1, true);
+        assert_eq!(q.pending_count(), 1);
+        assert!(q.is_completed(1));
+        assert!(!q.is_completed(2));
+        q.acknowledge(2, true);
+        assert_eq!(q.pending_count(), 0);
+        assert_eq!(q.entries().len(), 2);
+        assert_eq!(q.previous().unwrap().id, 2);
     }
 }
 

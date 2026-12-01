@@ -554,22 +554,13 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
         }
         if v.panel.queue_open {
             let entries = v.panel.queue.entries();
-            let title = format!(
-                "{} ({})",
-                i18n::queue_button(lang, pl::NavKey::QueueView, false),
-                entries.len()
-            );
+            let title = i18n::queue_progress(lang, v.panel.queue.pending_count(), entries.len());
             cv.ui_text_bold(&title, lt.row_x, lt.btn_y, 1.8, TEXT);
             let shortcut = crate::hotkey::queue_hotkey(v.panel.queue_hotkey).display();
-            let binding = i18n::queue_text(
-                lang,
-                if v.panel.queue_conflict {
-                    i18n::QueueText::ShortcutFailed
-                } else {
-                    i18n::QueueText::NextKey
-                },
-            );
-            let label = format!("{shortcut} · {binding}");
+            let binding = i18n::queue_text(lang, v.panel.queue_shortcut_status());
+            let label = if v.panel.queue.next().is_some() {
+                format!("{shortcut} · {binding}")
+            } else { binding.to_owned() };
             cv.fill(
                 &round_rect(lt.search_x, lt.search_y, lt.search_w, lt.search_h, 3.0),
                 (229, 239, 251, 255),
@@ -605,7 +596,10 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
                 };
                 let label = format!(
                     "{} {}. {}",
-                    if next == Some(entry.id) { "▶" } else { " " },
+                    if next == Some(entry.id) { "▶" }
+                    else if v.panel.queue.is_completed(entry.id) {
+                        i18n::queue_text(lang, i18n::QueueText::Pasted)
+                    } else { " " },
                     index + 1,
                     preview
                 );
@@ -614,12 +608,16 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
                     lt.row_x + 4.0,
                     y + 3.0,
                     1.55,
-                    TEXT,
+                    if v.panel.queue.is_completed(entry.id) { TEXT_DIM } else { TEXT },
                 );
             }
             if let Some(status) = v.panel.queue_status {
-                let text =
-                    sysfont::truncate_to_width(i18n::queue_text(lang, status), 1.3, lt.row_w);
+                let text = if matches!(status, i18n::QueueText::Target) {
+                    i18n::queue_target(lang, &shortcut)
+                } else {
+                    i18n::queue_text(lang, status).to_owned()
+                };
+                let text = sysfont::truncate_to_width(&text, 1.3, lt.row_w);
                 cv.ui_text(&text, lt.row_x, lt.footer_y + 2.0, 1.3, TEXT_DIM);
             }
             return;

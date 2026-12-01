@@ -1154,7 +1154,9 @@ impl Pet {
             if ticket.advance && ticket.revision == self.panel.queue.revision() {
                 self.panel.queue.acknowledge(ticket.ids[0], success);
             }
-            if !success {
+            if success {
+                self.panel.queue_status = None;
+            } else {
                 self.queue_message(i18n::QueueText::Failed);
             }
         }

@@ -79,6 +79,47 @@ fn hunter_burst_collects_every_clip_but_keeps_only_one_pending_reaction() {
 }
 
 #[test]
+fn every_cat_continuous_copy_burst_keeps_motion_smooth_and_finishes_its_latest_tail() {
+    let mut p = pet();
+    p.st.onboarded = true;
+    p.st.sound_mode = 0;
+    for kind in crate::cat::CatKind::ALL {
+        p.select_cat(kind).unwrap();
+        p.clips = ClipStore::default();
+        p.on_copy("start".into(), Some("First".into()), None);
+        p.advance();
+        // About 30 accepted clipboard notifications per second for two seconds,
+        // crossing animation boundaries rather than enqueueing in a single tick.
+        for i in 0..60 {
+            let before = p.fish.as_ref().map(|(badge, progress)| (badge.letter, *progress));
+            let source = if i == 59 { "Latest" } else { "Burst" };
+            p.on_copy(format!("burst {i}"), Some(source.into()), None);
+            assert_eq!(p.fish.as_ref().map(|(badge, progress)| (badge.letter, *progress)), before,
+                "{kind:?}: another copy must not replace or rewind the running motion");
+            p.last_tick -= std::time::Duration::from_millis(33);
+            p.advance();
+        }
+        assert_eq!(p.clips.len(), 61, "{kind:?}: decorative coalescing must not discard history");
+        let mut latest_seen = p.fish.as_ref().is_some_and(|(badge, _)| badge.letter == 'L');
+        let mut tail_starts = 0;
+        // All authored cycles are <=1.19s: the current remainder plus one full
+        // final reaction must finish within 2.64s, independent of the 60 copies.
+        for _ in 0..80 {
+            let was_idle = p.fish.is_none();
+            p.last_tick -= std::time::Duration::from_millis(33);
+            p.advance();
+            if let Some((badge, _)) = &p.fish {
+                latest_seen |= badge.letter == 'L';
+                tail_starts += usize::from(was_idle);
+            }
+        }
+        assert!(latest_seen, "{kind:?}: the latest pending source must represent the burst");
+        assert!(tail_starts <= 1, "{kind:?}: stopping copies must leave at most one pending reaction");
+        assert!(p.fish.is_none() && p.fish_queue.is_empty(), "{kind:?}: no per-copy replay backlog");
+    }
+}
+
+#[test]
 fn every_cat_fish_reaches_its_authored_mouth_and_crunch_location() {
     let badge = Badge::from_source(None);
     let mut p = pet();
@@ -1114,6 +1155,55 @@ fn ordered_queue_shortcut_presets_keep_legacy_panel_binding_untouched() {
         assert_eq!(crate::hotkey::queue_hotkey(p.st.queue_hotkey).key, key);
         assert_eq!(p.st.hotkey, panel_hotkey);
     }
+}
+
+#[test]
+fn successful_queue_output_clears_staged_target_and_previous_failure_feedback() {
+    let mut p = pet();
+    p.open_panel();
+    p.on_copy("first".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    p.on_copy("second".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    p.panel_nav(NavKey::QueueView);
+    assert!(p.panel_nav(NavKey::Enter).is_some());
+    p.queue_message(crate::i18n::QueueText::Target);
+    assert!(p.staged_queue_pick(false).is_some());
+    p.finish_queue_pick(true);
+    assert!(p.panel.queue_status.is_none(), "submitted output no longer awaits a target");
+    assert_eq!(p.panel.queue.pending_count(), 1);
+    assert!(p.next_queue_pick().is_some());
+    p.finish_queue_pick(false);
+    assert!(matches!(p.panel.queue_status, Some(crate::i18n::QueueText::Failed)));
+    assert_eq!(p.panel.queue.pending_count(), 1);
+    assert!(p.next_queue_pick().is_some());
+    p.finish_queue_pick(true);
+    assert!(p.panel.queue_status.is_none(), "a successful retry must clear its old failure");
+    assert_eq!(p.panel.queue.pending_count(), 0);
+}
+
+#[test]
+fn queue_hint_distinguishes_inactive_conflicted_and_completed_bindings() {
+    use crate::i18n::QueueText::*;
+    let mut p = pet();
+    p.open_panel();
+    p.queue_shortcut_failed();
+    assert!(matches!(p.panel.queue_shortcut_status(), QueueEmpty));
+    p.on_copy("shortcut progress".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    assert!(matches!(p.panel.queue_shortcut_status(), ShortcutFailed));
+    p.panel.clear_queue_shortcut_conflict();
+    assert!(p.panel.queue_status.is_none());
+    assert!(matches!(p.panel.queue_shortcut_status(), NextKey));
+    assert!(p.next_queue_pick().is_some());
+    p.finish_queue_pick(true);
+    assert!(matches!(p.panel.queue_shortcut_status(), QueueCompleted));
+    assert_eq!(p.panel.queue.pending_count(), 0);
+    assert_eq!(p.panel.queue.entries().len(), 1);
+    p.panel_nav(NavKey::QueueView);
+    assert!(p.panel_nav(NavKey::QueueReplay).is_some());
+    p.finish_queue_pick(true);
+    assert_eq!(p.panel.queue.pending_count(), 0);
 }
 
 #[test]

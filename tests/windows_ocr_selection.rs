@@ -445,33 +445,47 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
         }
         assert_ne!(SetWindowPos(frame, HWND_NOTOPMOST, 0, 0, 0, 0, placement), 0);
     };
-    let visible_panel = |open| {
-        wait("embedded panel activation style", || {
+    let pet_point = || {
+        wait("visible hit-testable part of the synthetic pet", || {
             pump();
-            ((GetWindowLongW(main, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0) == open)
-                .then_some(())
-        });
+            let mut bounds: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(main, &mut bounds), 0);
+            (bounds.top..bounds.bottom).step_by(5).find_map(|y| {
+                (bounds.left..bounds.right).step_by(5).map(|x| POINT { x, y })
+                    .find(|pt| WindowFromPoint(*pt) == main)
+            })
+        })
     };
-    visible_panel(false);
+    let visible_panel = |stage: &str, open: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            pump();
+            let style = GetWindowLongW(main, GWL_EXSTYLE) as u32;
+            let mut gui: GUITHREADINFO = std::mem::zeroed();
+            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            let ready = !open || (GetGUIThreadInfo(GetWindowThreadProcessId(main, null_mut()), &mut gui) != 0
+                && GetForegroundWindow() == main && gui.hwndActive == main && gui.hwndFocus == main);
+            if (style & WS_EX_NOACTIVATE == 0) == open && ready { break; }
+            assert!(Instant::now() < deadline,
+                "{stage}: expected open={open}, main={main:?}, alive={}, visible={}, style={style:#x}, foreground={:?}",
+                IsWindow(main), IsWindowVisible(main), GetForegroundWindow());
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    visible_panel("initial closed embedded panel", false);
     focus("A", frame_a, edit_a);
-    PostMessageW(main, WM_MBUTTONUP, 0, 0);
-    visible_panel(true);
+    // A posted notification does not grant the foreground rights of a user's
+    // click. Deliver actual input, then wait for focus as well as window style.
+    click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
+    visible_panel("middle-click opens embedded panel", true);
     send(main, WM_KEYDOWN, 0x24, 0); // Home selects the synthetic text row
     send(main, WM_KEYDOWN, 0x72, 0); // F3 adds it to the ordered queue
-    PostMessageW(main, WM_MBUTTONUP, 0, 0);
-    visible_panel(false);
+    // A held F3 must not toggle the just-added snapshot back out of the queue.
+    send(main, WM_KEYDOWN, 0x72, 1 << 30);
+    click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
+    visible_panel("middle-click closes embedded panel", false);
     focus("B", frame_b, edit_b);
-    let mut pet_bounds: RECT = std::mem::zeroed();
-    assert_ne!(GetWindowRect(main, &mut pet_bounds), 0);
-    let point = (pet_bounds.top..pet_bounds.bottom)
-        .step_by(5)
-        .find_map(|y| {
-            (pet_bounds.left..pet_bounds.right)
-                .step_by(5)
-                .map(|x| POINT { x, y })
-                .find(|pt| WindowFromPoint(*pt) == main)
-        })
-        .expect("visible hit-testable part of the synthetic pet");
+    let point = pet_point();
     click(point, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
     let thread = GetWindowThreadProcessId(main, null_mut());
     wait("native popup owned by the fixture pet", || {
@@ -485,15 +499,21 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
     });
     let point = menu_command_point(main, 56, pump);
     click(point, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
-    visible_panel(true);
+    visible_panel("context-menu command opens queue panel", true);
     // Post so the editor thread keeps dispatching during checked focus restore.
     PostMessageW(main, WM_KEYDOWN, VK_RETURN as usize, 0);
-    wait("queue text in editor B", || {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
         pump();
         let mut text = [0u16; 32];
         let len = GetWindowTextW(edit_b, text.as_mut_ptr(), 32);
-        (String::from_utf16_lossy(&text[..len as usize]) == "external fixture").then_some(())
-    });
+        if String::from_utf16_lossy(&text[..len as usize]) == "external fixture" { break; }
+        assert!(Instant::now() < deadline,
+            "queue text in editor B: main={main:?}, frame B={frame_b:?}, EDIT B={edit_b:?}, clipboard owner={:?}, foreground={:?}, focus={:?}, main style={:#x}, B text={:?}, A length={}",
+            GetClipboardOwner(), GetForegroundWindow(), GetFocus(), GetWindowLongW(main, GWL_EXSTYLE),
+            String::from_utf16_lossy(&text[..len as usize]), GetWindowTextLengthW(edit_a));
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(GetWindowTextLengthW(edit_a), 0);
     assert_eq!(GetForegroundWindow(), frame_b);
     assert_eq!(GetFocus(), edit_b);

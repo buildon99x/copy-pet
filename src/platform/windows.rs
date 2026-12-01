@@ -2121,6 +2121,17 @@ unsafe fn capture_notification(hwnd: HWND, seq: u32, epoch: u64) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Queue/OCR F-keys are literal single-press commands, not Ctrl+F4,
+    // Shift+F10 or autorepeat. Modified keys retain ordinary Windows handling.
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && (0x71..=0x79).contains(&wp) {
+        let ctrl = GetKeyState(0x11) < 0 || GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0;
+        let shift = GetKeyState(0x10) < 0;
+        let alt = GetKeyState(0x12) < 0;
+        let repeat = lp as usize & (1 << 30) != 0;
+        if !hotkey::accept_function_command(ctrl, shift, alt, repeat) {
+            return if ctrl || shift || alt { DefWindowProcW(hwnd, msg, wp, lp) } else { 0 };
+        }
+    }
     // The flyout window shares this wndproc; route its messages separately.
     if with_app(|a| !a.flyout_hwnd.is_null() && a.flyout_hwnd == hwnd).unwrap_or(false) {
         return flyout_proc(hwnd, msg, wp, lp);
@@ -2135,7 +2146,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let active = a.pet.panel.queue.next().map(|_| a.pet.panel.queue_hotkey);
                     if active != a.queue_active {
                         a.queue_active = active;
-                        a.pet.panel.queue_conflict = false;
+                        a.pet.panel.clear_queue_shortcut_conflict();
                         UnregisterHotKey(hwnd, 2);
                         if let Some(index) = active {
                             if RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, crate::hotkey::queue_hotkey(index).key as u32) == 0 {
@@ -2689,6 +2700,40 @@ pub fn run() {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+
+    #[test]
+    fn real_hotkey_holder_refuses_competing_registration_then_releases_it() {
+        let (ready, chosen) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || unsafe {
+            let owner = CreateWindowExW(0, wz("STATIC").as_ptr(), null(), 0,
+                0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
+            assert!(!owner.is_null());
+            // Reserve only a free synthetic chord; never unregister another app.
+            let chord = (0..10).find_map(|digit| {
+                let key = Hotkey::from_spec(&format!("ctrl+alt+{digit}"));
+                register_hotkey(owner, &key).then_some(key)
+            }).expect("no free synthetic test hotkey");
+            ready.send(chord).unwrap();
+            let _ = held.recv(); // Sender drop also releases on test failure.
+            UnregisterHotKey(owner, HOTKEY_ID);
+            DestroyWindow(owner);
+        });
+        let key = chosen.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        unsafe {
+            let contender = CreateWindowExW(0, wz("STATIC").as_ptr(), null(), 0,
+                0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
+            assert!(!contender.is_null());
+            let refused = !register_hotkey(contender, &key);
+            drop(release);
+            holder.join().unwrap();
+            let recovered = register_hotkey(contender, &key);
+            UnregisterHotKey(contender, HOTKEY_ID);
+            DestroyWindow(contender);
+            assert!(refused, "must not steal another thread's registered shortcut");
+            assert!(recovered, "the same chord must become available after release");
+        }
+    }
 
     static TEST_CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

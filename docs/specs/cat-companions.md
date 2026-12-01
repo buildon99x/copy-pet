@@ -48,6 +48,14 @@ pending reaction. Pause or hide cancels the fish, queue, particles and
 compression immediately. Hidden collection does not replay a backlog on reveal.
 The pause badge is a separate functional state, independent of sleeping.
 
+Rapid Ctrl+C is handled through accepted clipboard notifications, without
+observing keystrokes or storing input counts. A new capture does not restart or
+replace the running animation; it replaces the pending badge with the latest
+source. Once a burst stops, at most the current cycle's remainder and one final
+cycle remain (up to about 2.4 seconds for copy motion across the twelve cats,
+excluding a separately requested local affection). History capture and its
+normal deduplication/retention limits remain independent of decorative omission.
+
 ## Persistence and performance
 
 The stable string `cat_kind` defaults to `ragdoll` when missing, unknown or

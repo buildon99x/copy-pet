@@ -367,6 +367,21 @@ impl Panel {
             .collect()
     }
 
+    pub fn queue_shortcut_status(&self) -> crate::i18n::QueueText {
+        use crate::i18n::QueueText::*;
+        if self.queue.entries().is_empty() { QueueEmpty }
+        else if self.queue.next().is_none() { QueueCompleted }
+        else if self.queue_conflict { ShortcutFailed }
+        else { NextKey }
+    }
+
+    pub fn clear_queue_shortcut_conflict(&mut self) {
+        self.queue_conflict = false;
+        if matches!(self.queue_status, Some(crate::i18n::QueueText::ShortcutFailed)) {
+            self.queue_status = None;
+        }
+    }
+
     pub fn queue_button_at(&self, x: f32, y: f32) -> Option<NavKey> {
         let l = self.active_layout();
         if self.queue_open

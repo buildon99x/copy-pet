@@ -24,6 +24,10 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 ### Fixed
 - Restore the Windows tray and cat menu's checked Paste on select setting for the embedded clipboard panel.
 - Keep Windows responsive while preparing large clipboard images and their thumbnails, and avoid repeated image decoding when opening history or pasting images.
+- Require a single unmodified function-key press for queue and image-text commands, preventing held keys and modified shortcuts from running those actions accidentally.
+- Show remaining queue progress, distinguish completed entries and inactive shortcuts, and explain how to recover from an unavailable shortcut.
+- Clear obsolete destination/failure prompts after successful queued output and show the actual shortcut while waiting for the destination.
+- Clarify that Paste on select controls the embedded panel and label the panel hotkey menu as a change action.
 
 ## [2.5.4] - 2026-11-04
 

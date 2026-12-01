@@ -214,14 +214,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         (FooterKeys, Lang::Ko) => "^T 태그 | Enter 복사 | ^Enter 텍스트 | ^0-9 바로 복사 | Del 삭제 | ^Z 복구 | ^P 고정 | Tab 앱별",
         (MenuAutoClose, Lang::En) => "Close panel after copy",
         (MenuAutoClose, Lang::Ko) => "복사 후 패널 자동 닫기",
-        (MenuPasteOnSelect, Lang::En) => "Paste on select",
-        (MenuPasteOnSelect, Lang::Ko) => "선택 시 바로 붙여넣기",
+        (MenuPasteOnSelect, Lang::En) => "Embedded panel: paste on select",
+        (MenuPasteOnSelect, Lang::Ko) => "내장 패널: 선택 시 바로 붙여넣기",
         (ToastCopied, Lang::En) => "COPIED!",
         (ToastCopied, Lang::Ko) => "복사됨!",
-        (ToastPasteOn, Lang::En) => "AUTO-PASTE ON",
-        (ToastPasteOn, Lang::Ko) => "선택 시 붙여넣기 켜짐",
-        (ToastPasteOff, Lang::En) => "AUTO-PASTE OFF",
-        (ToastPasteOff, Lang::Ko) => "선택 시 붙여넣기 꺼짐",
+        (ToastPasteOn, Lang::En) => "EMBEDDED AUTO-PASTE ON",
+        (ToastPasteOn, Lang::Ko) => "내장 패널 자동 붙여넣기 켜짐",
+        (ToastPasteOff, Lang::En) => "EMBEDDED AUTO-PASTE OFF",
+        (ToastPasteOff, Lang::Ko) => "내장 패널 자동 붙여넣기 꺼짐",
         (ToastDeleted, Lang::En) => "DELETED - CTRL+Z TO UNDO",
         (ToastDeleted, Lang::Ko) => "삭제됨 - Ctrl+Z로 복구",
         (ToastRestored, Lang::En) => "RESTORED!",
@@ -267,7 +267,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         (ToastUpdateFailed, Lang::En) => "UPDATE FAILED",
         (ToastUpdateFailed, Lang::Ko) => "업데이트 실패",
         (ToastHotkeyFailed, Lang::En) => "MIDDLE CLICK · HOTKEY UNAVAILABLE",
-        (ToastHotkeyFailed, Lang::Ko) => "가운데 클릭 · 단축키 오류",
+        (ToastHotkeyFailed, Lang::Ko) => "단축키 사용 불가 · 가운데 클릭",
     }
 }
 
@@ -286,8 +286,8 @@ pub fn menu_clipboard(lang: Lang, hotkey: &str) -> String {
 /// cycles to the next preset (see [`crate::hotkey::next_preset`]).
 pub fn menu_hotkey(lang: Lang, hotkey: &str) -> String {
     match lang {
-        Lang::En => format!("Panel hotkey: {hotkey}"),
-        Lang::Ko => format!("패널 단축키: {hotkey}"),
+        Lang::En => format!("Change panel hotkey: {}", if hotkey.is_empty() { "unavailable" } else { hotkey }),
+        Lang::Ko => format!("패널 단축키 변경: {}", if hotkey.is_empty() { "사용 불가" } else { hotkey }),
     }
 }
 
@@ -867,6 +867,9 @@ pub enum QueueText {
     TextOnly,
     NextKey,
     ShortcutFailed,
+    QueueEmpty,
+    QueueCompleted,
+    Pasted,
     Target,
 }
 
@@ -885,8 +888,18 @@ pub fn queue_text(lang: Lang, msg: QueueText) -> &'static str {
         (Lang::Ko, Excluded) => "수집 보호 설정으로 이 항목을 추가할 수 없습니다.",
         (Lang::En, TextOnly) => "Combine requires one or more text clips.",
         (Lang::Ko, TextOnly) => "합치려면 텍스트 항목만 선택하세요.",
-        (Lang::En, ShortcutFailed) => "Shortcut unavailable · change F7",
-        (Lang::Ko, ShortcutFailed) => "단축키 등록 실패 · 변경 F7",
+        (Lang::En, ShortcutFailed) if cfg!(target_os = "macos") || cfg!(all(windows, not(feature = "portable")))
+            => "Unavailable · F7 change · Enter paste",
+        (Lang::Ko, ShortcutFailed) if cfg!(target_os = "macos") || cfg!(all(windows, not(feature = "portable")))
+            => "사용 불가 · F7 변경 · Enter 붙여넣기",
+        (Lang::En, ShortcutFailed) => "Unavailable · F7 change shortcut",
+        (Lang::Ko, ShortcutFailed) => "사용 불가 · F7로 단축키 변경",
+        (Lang::En, QueueEmpty) => "Back F2 to add items",
+        (Lang::Ko, QueueEmpty) => "목록 F2에서 항목을 추가하세요",
+        (Lang::En, QueueCompleted) => "All pasted · F5 replay · F7 change",
+        (Lang::Ko, QueueCompleted) => "모두 붙여넣음 · F5 다시 · F7 변경",
+        (Lang::En, Pasted) => "Done",
+        (Lang::Ko, Pasted) => "완료",
         (Lang::En, NextKey) => "Next paste · change F7",
         (Lang::Ko, NextKey) => "다음 붙여넣기 · 변경 F7",
     }
@@ -911,6 +924,20 @@ pub fn queue_button(lang: Lang, key: crate::panel::NavKey, open: bool) -> &'stat
         ko
     } else {
         en
+    }
+}
+
+pub fn queue_progress(lang: Lang, pending: usize, total: usize) -> String {
+    match lang {
+        Lang::En => format!("Queue · {pending}/{total} remaining"),
+        Lang::Ko => format!("대기열 · {pending}/{total} 남음"),
+    }
+}
+
+pub fn queue_target(lang: Lang, shortcut: &str) -> String {
+    match lang {
+        Lang::En => format!("Focus target · {shortcut}"),
+        Lang::Ko => format!("대상으로 이동 · {shortcut}"),
     }
 }
 

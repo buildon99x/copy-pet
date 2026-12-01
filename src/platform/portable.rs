@@ -706,7 +706,7 @@ impl PortableApp {
         if self.paste_workbench_editor(event, ctrl) {
             return;
         }
-        if let Some(key) = nav_from_key(event, ctrl) {
+        if let Some(key) = nav_from_key(event, ctrl, self.mods.shift_key(), self.mods.alt_key()) {
             if let Some(pick) = self.pet.panel_nav(key) {
                 self.set_clipboard(pick);
             }
@@ -1037,7 +1037,7 @@ impl PortableApp {
         if self.paste_workbench_editor(event, ctrl) {
             return;
         }
-        if let Some(key) = nav_from_key(event, ctrl) {
+        if let Some(key) = nav_from_key(event, ctrl, self.mods.shift_key(), self.mods.alt_key()) {
             let pick = self.pet.panel_nav(key);
             self.after_flyout_action(pick);
             return;
@@ -1380,7 +1380,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         let active = active.then_some(self.pet.panel.queue_hotkey);
         if self.queue_active != active {
             self.queue_active = active;
-            self.pet.panel.queue_conflict = false;
+            self.pet.panel.clear_queue_shortcut_conflict();
             if !self.hotkey.bind_queue(active.map(crate::hotkey::queue_hotkey)) && active.is_some() {
                 self.pet.queue_shortcut_failed();
             }
@@ -1425,7 +1425,12 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
 
 /// Maps a winit key event (+ Ctrl/Cmd state) to a panel [`NavKey`]. Shared by
 /// the embedded panel ([`PortableApp::panel_key`]) and the flyout window.
-fn nav_from_key(event: &winit::event::KeyEvent, ctrl: bool) -> Option<NavKey> {
+fn nav_from_key(event: &winit::event::KeyEvent, ctrl: bool, shift: bool, alt: bool) -> Option<NavKey> {
+    if matches!(event.physical_key, PhysicalKey::Code(KeyCode::F2 | KeyCode::F3 |
+        KeyCode::F4 | KeyCode::F5 | KeyCode::F6 | KeyCode::F7))
+        && !crate::hotkey::accept_function_command(ctrl, shift, alt, event.repeat) {
+        return None;
+    }
     match event.physical_key {
         PhysicalKey::Code(KeyCode::ArrowUp) => Some(NavKey::Up),
         PhysicalKey::Code(KeyCode::ArrowDown) => Some(NavKey::Down),
