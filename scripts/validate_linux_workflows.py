@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from x11_test_key import press_function_key
 
 
 def main():
@@ -70,7 +71,10 @@ def main():
                            check=True, timeout=10)
 
             def key(chord):
-                subprocess.run(["xdotool", "key", "--clearmodifiers", chord], check=True, timeout=5)
+                if chord in {"F2", "F3", "F4", "F5", "F6", "F7"}:
+                    press_function_key(chord)
+                else:
+                    subprocess.run(["xdotool", "key", "--clearmodifiers", chord], check=True, timeout=5)
                 time.sleep(0.25)
 
             # F3 adds snapshots in visible newest-first order; F2 shows the queue.

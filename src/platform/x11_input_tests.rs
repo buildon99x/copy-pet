@@ -26,7 +26,11 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 let id = id.to_string();
                 run(&["windowfocus", "--sync", &id, "type", "--clearmodifiers", "--window", &id, "Linux synthetic"]);
                 for key in ["F3", "Down", "F3", "F2"] {
-                    run(&["key", "--clearmodifiers", key]);
+                    if key.starts_with('F') {
+                        assert!(std::process::Command::new("python3")
+                            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/x11_test_key.py"))
+                            .arg(key).status().unwrap().success());
+                    } else { run(&["key", "--clearmodifiers", key]); }
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 done.store(true, Ordering::Release);
