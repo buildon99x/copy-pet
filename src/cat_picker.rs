@@ -11,6 +11,31 @@ use tiny_skia::{Paint, Pixmap, PixmapPaint, Rect, Transform};
 
 pub const WIDTH: f32 = 600.0;
 pub const HEIGHT: f32 = 568.0;
+const MODES: [(f32, f32, PickerText); 4] = [
+    (12.0, 68.0, PickerText::Idle), (86.0, 72.0, PickerText::Copy),
+    (164.0, 68.0, PickerText::Sleep), (238.0, 74.0, PickerText::Petting),
+];
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+    #[test]
+    fn affection_preview_uses_authored_poses_without_applying_and_stays_bounded() {
+        for kind in CatKind::ALL {
+            let mut picker = CatPicker::new(kind);
+            picker.preview_mode(3);
+            assert_eq!(picker.frame(), 16, "preview begins with authored eye contact");
+            picker.started = Instant::now() - std::time::Duration::from_secs_f32(kind.affection_duration()*0.55);
+            assert_eq!(picker.frame(), 18);
+            assert!(picker.preview.get(picker.frame()).is_some(), "the displayed pose is cached");
+            assert!(picker.preview.iter().map(|p|p.data().len()).sum::<usize>() < 1024*1024);
+            picker.started = Instant::now() - std::time::Duration::from_secs(2);
+            assert_eq!(picker.frame(), 0, "preview settles instead of demanding attention forever");
+            assert!(matches!(picker.click(270.0, 540.0), Action::None));
+            assert_eq!(picker.selected, kind);
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub enum Action {
     None,
@@ -30,12 +55,12 @@ impl CatPicker {
         let thumbnails = CatKind::ALL
             .into_iter()
             .map(|kind| {
-                let mut pm = Pixmap::new(108, 81).unwrap();
+                let mut pm = Pixmap::new(96, 72).unwrap();
                 if let Ok(art) = CatArt::load_thumbnail(kind) {
                     art.draw(
                         &mut pm,
                         0,
-                        Transform::from_translate(0.0, -56.0).post_scale(0.45, 0.45),
+                        Transform::from_translate(0.0, -56.0).post_scale(0.4, 0.4),
                     );
                 }
                 pm
@@ -57,7 +82,7 @@ impl CatPicker {
         self.mode = 0;
         self.preview.clear();
         if let Ok(art) = CatArt::load_preview(kind) {
-            for frame in 0..16 {
+            for frame in 0..crate::hunter_art::FRAME_COUNT {
                 let mut pm = Pixmap::new(120, 90).unwrap();
                 art.draw(
                     &mut pm,
@@ -77,7 +102,7 @@ impl CatPicker {
         self.select(CatKind::ALL[next]);
     }
     pub fn preview_mode(&mut self, mode: u8) {
-        self.mode = mode.min(2);
+        self.mode = mode.min(3);
         self.started = Instant::now();
     }
     pub fn frame(&self) -> usize {
@@ -91,6 +116,12 @@ impl CatPicker {
                 }
             }
             2 => 15,
+            3 => {
+                let elapsed = self.started.elapsed().as_secs_f32();
+                if elapsed < self.selected.affection_duration() {
+                    self.selected.affection_frame(elapsed)
+                } else { 0 }
+            },
             _ => 0,
         }
     }
@@ -103,15 +134,8 @@ impl CatPicker {
             }
         }
         if (528.0..558.0).contains(&y) {
-            if (12.0..92.0).contains(&x) {
-                self.mode = 0;
-            }
-            if (98.0..178.0).contains(&x) {
-                self.mode = 1;
-                self.started = Instant::now();
-            }
-            if (184.0..264.0).contains(&x) {
-                self.mode = 2;
+            if let Some(mode) = MODES.iter().position(|(left,width,_)| (*left..left+width).contains(&x)) {
+                self.preview_mode(mode as u8);
             }
             if (318.0..496.0).contains(&x) {
                 return Action::Apply(self.selected);
@@ -131,40 +155,40 @@ impl CatPicker {
         let rect = |pm: &mut Pixmap, x, y, w, h, color: (u8, u8, u8, u8)| {
             let mut paint = Paint::default();
             paint.set_color_rgba8(color.0, color.1, color.2, color.3);
-            pm.fill_rect(Rect::from_xywh(x, y, w, h).unwrap(), &paint, ts, None);
+            if w > 8.0 && h > 8.0 {
+                if let Some(path)=crate::render::round_rect(x,y,w,h,8.0) {
+                    pm.fill_path(&path,&paint,tiny_skia::FillRule::Winding,ts,None);
+                }
+            } else {
+                pm.fill_rect(Rect::from_xywh(x, y, w, h).unwrap(), &paint, ts, None);
+            }
         };
         let text = |pm: &mut Pixmap, s: &str, x, y, px| {
             sysfont::draw(pm, s, x, y, px, (67, 62, 57, 255), ts)
         };
         rect(pm, 0.0, 0.0, WIDTH, HEIGHT, (250, 248, 244, 255));
         text(pm, i18n::picker(lang, PickerText::Title), 16.0, 12.0, 2.0);
-        text(pm, i18n::picker(lang, PickerText::Hint), 16.0, 33.0, 1.3);
+        text(pm, i18n::picker(lang, PickerText::Hint), 16.0, 33.0, 1.55);
         for (i, kind) in CatKind::ALL.into_iter().enumerate() {
             let x = 12.0 + (i % 4) as f32 * 144.0;
             let y = 50.0 + (i / 4) as f32 * 108.0;
-            rect(
-                pm,
-                x,
-                y,
-                138.0,
-                102.0,
-                if kind == self.selected {
-                    (210, 228, 241, 255)
-                } else {
-                    (238, 235, 229, 255)
-                },
-            );
+            if kind == self.selected {
+                rect(pm,x,y,138.0,102.0,(84,72,58,255));
+                rect(pm,x+2.0,y+2.0,134.0,98.0,(210,228,241,255));
+            } else {
+                rect(pm,x,y,138.0,102.0,(238,235,229,255));
+            }
             pm.draw_pixmap(
                 0,
                 0,
                 self.thumbnails[i].as_ref(),
                 &PixmapPaint::default(),
-                Transform::from_translate(x + 15.0, y - 5.0).post_concat(ts),
+                Transform::from_translate(x + 21.0, y).post_concat(ts),
                 None,
             );
-            let (a, b) = sysfont::wrap_two(kind.name(lang), 1.35, 130.0);
-            text(pm, &a, x + 5.0, y + 76.0, 1.35);
-            text(pm, &b, x + 5.0, y + 89.0, 1.35);
+            let (a, b) = sysfont::wrap_two(kind.name(lang), 1.6, 128.0);
+            text(pm, &a, x + 5.0, y + 75.0, 1.6);
+            text(pm, &b, x + 5.0, y + 88.0, 1.6);
         }
         if let Some(frame) = self.preview.get(self.frame()) {
             pm.draw_pixmap(
@@ -176,7 +200,7 @@ impl CatPicker {
                 None,
             );
         }
-        text(pm, self.selected.name(lang), 148.0, 382.0, 1.8);
+        text(pm, self.selected.name(lang), 148.0, 382.0, 2.15);
         text(
             pm,
             i18n::picker(lang, PickerText::Appearance),
@@ -184,9 +208,9 @@ impl CatPicker {
             407.0,
             1.3,
         );
-        let (a, b) = sysfont::wrap_two(self.selected.description(lang), 1.45, 430.0);
-        text(pm, &a, 148.0, 424.0, 1.45);
-        text(pm, &b, 148.0, 440.0, 1.45);
+        let (a, b) = sysfont::wrap_two(self.selected.description(lang), 1.65, 430.0);
+        text(pm, &a, 148.0, 424.0, 1.65);
+        text(pm, &b, 148.0, 440.0, 1.65);
         text(
             pm,
             i18n::picker(lang, PickerText::Persona),
@@ -194,16 +218,13 @@ impl CatPicker {
             464.0,
             1.3,
         );
-        let (a, b) = sysfont::wrap_two(self.selected.persona(lang), 1.45, 430.0);
-        text(pm, &a, 148.0, 481.0, 1.45);
-        text(pm, &b, 148.0, 497.0, 1.45);
-        for (x, w, label) in [
-            (12.0, 80.0, PickerText::Idle),
-            (98.0, 80.0, PickerText::Copy),
-            (184.0, 80.0, PickerText::Sleep),
+        let (a, b) = sysfont::wrap_two(self.selected.persona(lang), 1.65, 430.0);
+        text(pm, &a, 148.0, 481.0, 1.65);
+        text(pm, &b, 148.0, 497.0, 1.65);
+        for (x, w, label) in MODES.into_iter().chain([
             (318.0, 178.0, PickerText::Apply),
             (502.0, 86.0, PickerText::Close),
-        ] {
+        ]) {
             rect(
                 pm,
                 x,
@@ -212,11 +233,18 @@ impl CatPicker {
                 30.0,
                 if matches!(label, PickerText::Apply) {
                     (202, 225, 206, 255)
+                } else if MODES.iter().position(|(left,_,_)| *left==x)==Some(self.mode as usize) {
+                    (205,224,240,255)
                 } else {
                     (226, 223, 216, 255)
                 },
             );
-            text(pm, i18n::picker(lang, label), x + 9.0, 538.0, 1.45);
+            let label = i18n::picker(lang, label);
+            if MODES.iter().position(|(left,_,_)| *left==x)==Some(self.mode as usize) {
+                rect(pm,x+6.0,553.0,w-12.0,2.0,(84,72,58,255));
+            }
+            let label_width = sysfont::measure(label, 1.7);
+            text(pm, label, x + (w-label_width)/2.0, 537.0, 1.7);
         }
     }
 }

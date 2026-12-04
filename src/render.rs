@@ -16,6 +16,13 @@ use tiny_skia::{
 pub const CANVAS_W: f32 = 240.0;
 pub const CANVAS_H: f32 = 256.0;
 
+/// Stable labeled controls use the cat's existing clear top margin.
+pub const COMPANION_BUTTONS: [(f32, f32); 2] = [(8.0, 106.0), (122.0, 110.0)];
+pub fn companion_button_at(x: f32, y: f32) -> Option<usize> {
+    if !(6.0..36.0).contains(&y) { return None; }
+    COMPANION_BUTTONS.iter().position(|(left, width)| (*left..left+width).contains(&x))
+}
+
 // palette
 const OUTLINE: (u8, u8, u8, u8) = (84, 72, 58, 255);
 const TEXT: (u8, u8, u8, u8) = (84, 72, 58, 255);
@@ -146,9 +153,11 @@ pub struct Scene<'a> {
     pub particles: &'a [Particle],
     pub fish: Option<FishView<'a>>,
     pub toast: Option<(&'a str, f32)>,
-    /// First-run guidance banner (the panel hotkey) shown above the cat until
+    /// First-run companion gesture guidance shown above the cat until
     /// the user opens the panel for the first time; `None` afterwards.
     pub hotkey_hint: Option<&'a str>,
+    pub companion_controls: bool,
+    pub companion_hover: Option<usize>,
     pub lang: Lang,
     /// Top-left of the cat canvas inside the window canvas (non-zero when
     /// the clipboard panel is open).
@@ -174,7 +183,7 @@ fn oval(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
     pb.finish()
 }
 
-fn round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let k = 0.5523 * r;
     let mut pb = PathBuilder::new();
@@ -330,6 +339,19 @@ fn draw_scene(pm: &mut Pixmap, sc: &Scene, scale: f32, density: f32) {
         draw_particle(&mut cv, p);
     }
 
+    if sc.companion_controls {
+        for (index, (x, width)) in COMPANION_BUTTONS.into_iter().enumerate() {
+            let button = round_rect(x, 6.0, width, 30.0, 10.0);
+            cv.fill(&button, if sc.companion_hover == Some(index) {
+                (224, 232, 238, 255)
+            } else if index == 0 { (250, 240, 222, 255) } else { (237, 243, 249, 255) });
+            cv.stroke(&button, fade(OUTLINE, 0.65), 1.2);
+            let label = t(sc.lang, if index == 0 { Msg::CompanionChoose } else { Msg::CompanionClipboard });
+            let width = sysfont::measure(label, 1.75);
+            cv.ui_text(label, x + (COMPANION_BUTTONS[index].1-width)/2.0, 14.0, 1.75, TEXT);
+        }
+    }
+
     // toast pill. Clamp the pill to the canvas and truncate the text to fit,
     // mirroring the hotkey-hint block below — a long toast (e.g. the macOS
     // "enable Accessibility" instruction or a hotkey fallback notice) would
@@ -339,24 +361,25 @@ fn draw_scene(pm: &mut Pixmap, sc: &Scene, scale: f32, density: f32) {
             let w = (sysfont::measure(text, 2.0) + 20.0).min(CANVAS_W - 8.0);
             let x = (CANVAS_W - w) / 2.0;
             let label = sysfont::truncate_to_width(text, 2.0, w - 20.0);
-            let pill = round_rect(x, 30.0, w, 20.0, 9.0);
+            let pill = round_rect(x, 62.0, w, 20.0, 9.0);
             cv.fill(&pill, fade((255, 233, 168, 255), a));
             cv.stroke(&pill, fade(OUTLINE, a), 2.0);
-            cv.ui_text(&label, x + 10.0, 33.0, 2.0, fade(TEXT, a));
+            cv.ui_text(&label, x + 10.0, 65.0, 2.0, fade(TEXT, a));
         }
     }
 
-    // first-run hotkey hint: a pill in the clear space above the cat's ears.
+    // First-run gesture guidance beneath the persistent entry controls.
     // Only shown while the panel is closed, so `cv` here is scale-only (origin
     // is (0,0)) and these are window coordinates.
     if let Some(hint) = sc.hotkey_hint {
-        let w = (sysfont::measure(hint, 1.7) + 22.0).min(CANVAS_W - 8.0);
+        let w = (sysfont::measure(hint, 1.5) + 12.0).min(CANVAS_W - 8.0);
         let x = (CANVAS_W - w) / 2.0;
-        let label = sysfont::truncate_to_width(hint, 1.7, w - 22.0);
-        let pill = round_rect(x, 6.0, w, 20.0, 9.0);
-        cv.fill(&pill, (255, 233, 168, 255));
-        cv.stroke(&pill, OUTLINE, 2.0);
-        cv.ui_text(&label, x + 11.0, 9.0, 1.7, TEXT);
+        let label = sysfont::truncate_to_width(hint, 1.5, w - 12.0);
+        // Native companions float over arbitrary desktops, including dark ones.
+        let caption = round_rect(x, 41.0, w, 21.0, 8.0);
+        cv.fill(&caption, (250,247,242,255));
+        cv.stroke(&caption, fade(OUTLINE,0.45), 1.0);
+        cv.ui_text(&label, x + 6.0, 44.0, 1.5, TEXT_DIM);
     }
 }
 
@@ -522,8 +545,108 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     let lt = v.panel.active_layout();
 
     let card = round_rect(lt.card_x, lt.card_y, lt.card_w, lt.card_h, 12.0);
-    cv.fill(&card, (255, 255, 255, 247));
+    // Reading surfaces stay opaque over busy desktops; the cat remains transparent.
+    cv.fill(&card, (250, 248, 244, 255));
     cv.stroke(&card, OUTLINE, 2.5);
+
+    if v.panel.ai_view.is_none() {
+        for (key, x, y, w) in v.panel.queue_buttons() {
+            let label = i18n::queue_button(lang, key, v.panel.queue_open);
+            let label = if key == pl::NavKey::QueueView && !v.panel.queue_open {
+                format!("{} ({})", label, v.panel.queue.entries().len())
+            } else {
+                label.to_owned()
+            };
+            cv.fill(
+                &round_rect(
+                    x + 1.0,
+                    y,
+                    w - 2.0,
+                    if v.panel.queue_open { 20.0 } else { 15.0 },
+                    3.0,
+                ),
+                (229, 239, 251, 255),
+            );
+            let size = if v.panel.queue_open { 1.6 } else { 1.4 };
+            cv.ui_text(
+                &sysfont::truncate_to_width(&label, size, w - 6.0),
+                x + 3.0,
+                y + 2.0,
+                size,
+                TEXT,
+            );
+        }
+        if v.panel.queue_open {
+            let entries = v.panel.queue.entries();
+            let title = i18n::queue_progress(lang, v.panel.queue.pending_count(), entries.len());
+            cv.ui_text_bold(&title, lt.row_x, lt.btn_y, 1.8, TEXT);
+            let shortcut = crate::hotkey::queue_hotkey(v.panel.queue_hotkey).display();
+            let binding = i18n::queue_text(lang, v.panel.queue_shortcut_status());
+            let label = if v.panel.queue.next().is_some() {
+                format!("{shortcut} · {binding}")
+            } else { binding.to_owned() };
+            cv.fill(
+                &round_rect(lt.search_x, lt.search_y, lt.search_w, lt.search_h, 3.0),
+                (229, 239, 251, 255),
+            );
+            cv.ui_text(
+                &sysfont::truncate_to_width(&label, 1.55, lt.search_w - 8.0),
+                lt.search_x + 4.0,
+                lt.search_y + 2.0,
+                1.55,
+                TEXT,
+            );
+            let next = v.panel.queue.next().map(|entry| entry.id);
+            for (row, (index, entry)) in entries
+                .iter()
+                .enumerate()
+                .skip(v.panel.queue_start())
+                .enumerate()
+            {
+                let y = lt.rows_y + row as f32 * 22.0;
+                if y + 22.0 > lt.footer_y - 46.0 {
+                    break;
+                }
+                if index == v.panel.queue_sel.min(entries.len().saturating_sub(1)) {
+                    cv.fill(
+                        &round_rect(lt.row_x, y, lt.row_w, 21.0, 3.0),
+                        (223, 237, 252, 255),
+                    );
+                }
+                let preview = if entry.image.is_some() {
+                    t(lang, Msg::ImageClip)
+                } else {
+                    entry.flattened()
+                };
+                let label = format!(
+                    "{} {}. {}",
+                    if next == Some(entry.id) { "▶" }
+                    else if v.panel.queue.is_completed(entry.id) {
+                        i18n::queue_text(lang, i18n::QueueText::Pasted)
+                    } else { " " },
+                    index + 1,
+                    preview
+                );
+                cv.ui_text(
+                    &sysfont::truncate_to_width(&label, 1.55, lt.row_w - 8.0),
+                    lt.row_x + 4.0,
+                    y + 3.0,
+                    1.55,
+                    if v.panel.queue.is_completed(entry.id) { TEXT_DIM } else { TEXT },
+                );
+            }
+            if let Some(status) = v.panel.queue_status.or_else(|| v.panel.queue_target_pending.then_some(i18n::QueueText::Target)) {
+                let text = if matches!(status, i18n::QueueText::Target) {
+                    i18n::queue_target(lang, &shortcut)
+                } else {
+                    i18n::queue_text(lang, status).to_owned()
+                };
+                let text = sysfont::truncate_to_width(&text, 1.3, lt.row_w);
+                cv.ui_text(&text, lt.row_x, lt.footer_y + 2.0, 1.3, TEXT_DIM);
+            }
+            return;
+        }
+    }
 
     if let Some(view) = &v.panel.ai_view {
         let title = sysfont::truncate_to_width(&view.title, 1.8, lt.btn_view_x - lt.row_x - 8.0);
@@ -730,19 +853,26 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     let visible = v.panel.visible(v.store);
     let total = visible.len();
     if total == 0 {
-        let msg = if v.store.is_empty() {
-            t(lang, Msg::PanelEmpty)
+        let (title, help) = if v.store.is_empty() && !v.capture {
+            (Msg::PausedEmpty, Msg::PausedHelp)
+        } else if v.store.is_empty() {
+            (Msg::PanelEmpty, Msg::EmptyHelp)
         } else {
-            t(lang, Msg::PanelNoMatch)
+            (Msg::PanelNoMatch, Msg::NoMatchHelp)
         };
+        let msg = t(lang, title);
         let w = sysfont::measure(msg, 1.8);
         cv.ui_text(
             msg,
             lt.card_x + (lt.card_w - w) / 2.0,
-            lt.rows_y + lt.row_h * lt.rows as f32 / 2.0 - 8.0,
+            lt.rows_y + lt.row_h * lt.rows as f32 / 2.0 - 18.0,
             1.8,
             TEXT_DIM,
         );
+        let help = sysfont::truncate_to_width(t(lang, help), 1.55, lt.row_w-8.0);
+        let width = sysfont::measure(&help, 1.55);
+        cv.ui_text(&help, lt.card_x+(lt.card_w-width)/2.0,
+            lt.rows_y + lt.row_h*lt.rows as f32/2.0 + 6.0, 1.55, TEXT_DIM);
     }
     let hover = v
         .panel
@@ -826,6 +956,11 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
         } else {
             pl::OVF_ZONE + pl::PIN_ZONE + if quick { 16.0 } else { 0.0 }
         };
+        if let Some(pos) = v.panel.queue.entries().iter().position(|entry| entry.id == clip.id) {
+            let order = format!("[{}]", pos+1);
+            cv.ui_text_bold(&order,tx,ry+4.5,BODY_PX,TEXT);
+            tx += sysfont::measure(&order,BODY_PX)+4.0;
+        }
         let tmax = right - cluster - tx - 6.0;
         let image_label = clip.image.as_ref().map(|image| {
             format!(
@@ -835,7 +970,16 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
                 image.height
             )
         });
-        let flat = image_label.as_deref().unwrap_or_else(|| clip.flattened());
+        let flat = clip.ocr_text.as_deref().map(|s| {
+            // Bound per-frame shaping of potentially long OCR output.
+            &s[..s.char_indices().nth(160).map_or(s.len(), |(end, _)| end)]
+        }).or(image_label.as_deref()).unwrap_or_else(|| clip.flattened());
+        #[cfg(all(windows, not(feature = "portable")))]
+        let flat = match v.panel.ocr_status {
+            Some((id, generation, msg)) if id == clip.id && generation == clip.image_generation && msg != i18n::ImageTextMessage::Ready =>
+                i18n::image_text_message(lang, msg),
+            _ => flat,
+        };
         let (line1, line2) = if thumb {
             sysfont::wrap_two(flat, BODY_PX, tmax)
         } else {
@@ -946,7 +1090,12 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     );
     let count = i18n::clip_count(lang, v.store.len(), v.store.pinned_count());
     cv.ui_text(&count, lt.card_x + 10.0, lt.footer_y + 3.0, 1.4, TEXT_DIM);
-    let keys = sysfont::truncate_to_width(t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditKeys } else { Msg::FooterKeys }), 1.25, lt.row_w);
+    let keys = t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditKeys } else { Msg::FooterKeys });
+    #[cfg(all(windows, not(feature = "portable")))]
+    let keys = if v.panel.tag_edit.is_none() && visible.get(v.panel.sel).is_some_and(|clip| clip.image.is_some()) {
+        i18n::image_text_message(lang, i18n::ImageTextMessage::Actions)
+    } else { keys };
+    let keys = sysfont::truncate_to_width(keys, 1.25, lt.row_w);
     let kw = sysfont::measure(&keys, 1.25);
     cv.ui_text(
         &keys,

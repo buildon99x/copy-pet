@@ -30,6 +30,8 @@ fn base_scene(lang: Lang) -> Scene<'static> {
         fish: None,
         toast: None,
         hotkey_hint: None,
+        companion_controls: true,
+        companion_hover: None,
         lang,
         origin: (0.0, 0.0),
     }
@@ -73,6 +75,9 @@ fn main() {
         store.add_image(clipcat::clip_image::ClipImage::from_pixmap(&image).unwrap(), Some("SnippingTool".into()));
         let id = store.visible("").iter().find(|c| c.image.is_some()).unwrap().id;
         store.set_tags(id, "디자인, 참고");
+        let clip = store.get(id).unwrap();
+        let (generation, captured) = (clip.image_generation, clip.image.clone().unwrap());
+        store.set_ocr_text(id, generation, &captured, "Receipt 12345 · 영수증".into());
         // Keep the image ahead of the demo's pinned text for this preview.
         store.toggle_pin(id);
         for (lang,name) in [(Lang::Ko,"8-images-tags-ko"),(Lang::En,"8-images-tags-en")] {
@@ -150,7 +155,8 @@ fn main() {
         (Lang::Ko, "클립보드: WIN+SHIFT+V", "2b-hint-ko"),
     ] {
         let mut sc = base_scene(lang);
-        sc.hotkey_hint = Some(hint);
+        let _ = hint;
+        sc.hotkey_hint = Some(clipcat::i18n::t(lang, clipcat::i18n::Msg::CompanionGuide));
         let mut pm = Pixmap::new(240, 256).unwrap();
         render::render_card(&mut pm, &sc, 1.0);
         save(&pm, &dir, name);
@@ -440,6 +446,66 @@ fn main() {
             save(&pm, &dir, &format!("9-ai-{mode}-{}", lang.code()));
         }
     }
+    for lang in [Lang::En, Lang::Ko] {
+        let store = demo_store();
+        let mut panel = Panel::default();
+        panel.toggle();
+        panel.standalone = true;
+        for clip in store.visible("").iter().take(3) {
+            panel.queue.toggle(clip);
+        }
+        panel.queue_open = true;
+        for state in ["progress", "conflict", "completed", "target", "empty"] {
+            match state {
+                "progress" => {
+                    let id = panel.queue.next().unwrap().id;
+                    panel.queue.acknowledge(id, true);
+                }
+                "conflict" => panel.queue_conflict = true,
+                "completed" => {
+                    while let Some(id) = panel.queue.next().map(|entry| entry.id) {
+                        panel.queue.acknowledge(id, true);
+                    }
+                    panel.clear_queue_shortcut_conflict();
+                }
+                "target" => panel.queue_status = Some(clipcat::i18n::QueueText::Target),
+                _ => { panel.queue.clear(); panel.queue_status = None; },
+            }
+            let lt = panel.active_layout();
+            let mut pm = Pixmap::new(lt.canvas_w as u32, lt.canvas_h as u32).unwrap();
+            render::draw_panel(&mut pm, &PanelView { panel: &panel, store: &store, lang,
+                capture: true, hint: "", caret: false });
+            save(&pm, &dir, &format!("ordered-{state}-{}", lang.code()));
+        }
+        // Preserve the original history/queue examples with pending items.
+        for clip in store.visible("").iter().take(3) { panel.queue.toggle(clip); }
+        for open in [false, true] {
+            panel.queue_open = open;
+            let lt = panel.active_layout();
+            let mut pm = Pixmap::new(lt.canvas_w as u32, lt.canvas_h as u32).unwrap();
+            render::draw_panel(
+                &mut pm,
+                &PanelView {
+                    panel: &panel,
+                    store: &store,
+                    lang,
+                    capture: true,
+                    hint: "",
+                    caret: false,
+                },
+            );
+            save(
+                &pm,
+                &dir,
+                &format!(
+                    "ordered-{}-{}",
+                    if open { "queue" } else { "history" },
+                    lang.code()
+                ),
+            );
+        }
+    }
+
     // Illustrated ragdoll: every motion frame, all pet sizes, and the persistent
     // pause marker. These are renderer previews, distinct from live captures.
     for frame in 0..16 {
@@ -480,6 +546,21 @@ fn main() {
         let mut pm=Pixmap::new(w as u32,h as u32).unwrap();
         p.render_card(&mut pm);
         save(&pm,&dir,&format!("11-cat-picker-{}",lang.code()));
+        p.panel_char('4');
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        p.render_card(&mut pm);
+        save(&pm,&dir,&format!("11-cat-petting-{}",lang.code()));
+    }
+    for lang in [Lang::En, Lang::Ko] {
+        for state in ["empty", "paused", "no-match"] {
+            let mut panel = Panel::default(); panel.toggle(); panel.standalone=true;
+            let mut store = ClipStore::default();
+            if state=="no-match" { store.add_copy("synthetic memory".into(),None); panel.query="missing".into(); }
+            let lt=panel.active_layout();
+            let mut pm=Pixmap::new(lt.canvas_w as u32,lt.canvas_h as u32).unwrap();
+            render::draw_panel(&mut pm,&PanelView {panel:&panel,store:&store,lang,capture:state!="paused",hint:"",caret:false});
+            save(&pm,&dir,&format!("companion-{state}-{}",lang.code()));
+        }
     }
     for kind in clipcat::cat::CatKind::ALL {
         let began=std::time::Instant::now();

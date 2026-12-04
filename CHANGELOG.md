@@ -16,6 +16,27 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 
 ## [Unreleased]
 
+- Preserve staged replay/combine intent after a failed portable paste, keep target guidance through shortcut changes, and ignore modified or repeated local preference shortcuts.
+- Restore the hidden Windows companion when opening its queue from the tray. Apply clipboard generation cutovers at privacy/history actions so old private copies stay skipped and new permitted copies are not lost before the next poll.
+- Respect Num Lock navigation keys in portable panels while keeping numeric input available.
+
+### Added
+- Open cat selection and clipboard history from labeled buttons on the companion, and preview each cat's quiet petting response before choosing.
+- Recognize text in a selected Windows clipboard image locally, search its words, preview the result, or copy the extracted text.
+- Queue up to 16 clipboard items, reorder them, and paste them one at a time with Ctrl+Alt+J. Replay the previous item or combine text entries with newlines.
+- Exclude future clipboard captures by application and automatically remove unpinned clips after 1, 7 or 30 days. Windows and macOS also skip supported confidential clipboard markers.
+
+### Fixed
+- Make gallery selection and preview modes easier to see, increase gallery label sizes, and give empty/search/paused clipboard states a useful next step.
+- Keep clipboard reading surfaces opaque over busy desktops and first-use guidance readable on dark backgrounds.
+- Accept normal Ctrl/Cmd+V in search and tag editors without pasting into queue or cat-selection views.
+- Restore the Windows tray and cat menu's checked Paste on select setting for the embedded clipboard panel.
+- Keep Windows responsive while preparing large clipboard images and their thumbnails, and avoid repeated image decoding when opening history or pasting images.
+- Require a single unmodified function-key press for queue and image-text commands, preventing held keys and modified shortcuts from running those actions accidentally.
+- Show remaining queue progress, distinguish completed entries and inactive shortcuts, and explain how to recover from an unavailable shortcut.
+- Clear obsolete destination/failure prompts after successful queued output and show the actual shortcut while waiting for the destination.
+- Clarify that Paste on select controls the embedded panel and label the panel hotkey menu as a change action.
+
 ## [2.5.4] - 2026-11-04
 
 ### Changed

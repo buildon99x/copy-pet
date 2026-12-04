@@ -40,6 +40,11 @@ its primary platform, and neither gap was caught because **the flyout's intent
 
 ## Fix
 
+2026-11-30 follow-up: restore the native checked Paste on select menu command
+itself, shared by cat and tray menus. Test the actual HMENU labels, command and
+checked state in both languages. The earlier core fix alone left the embedded
+panel's setting unreachable on Windows.
+
 Decouple the flyout's intent from the opt-in setting in the core:
 
 ```rust

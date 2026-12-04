@@ -18,3 +18,5 @@ before touching the related area.
 | [0009](0009-macos-flyout-initial-focus.md) | Initial Cocoa focus loss dismissed flyout before Enter; native paste needs explicit Command flags | macOS clipboard |
 
 | [0010](0010-apple-lipo-argument-order.md) | Put the input before `-verify_arch` for strict Apple lipo parsing | macOS updater / CI |
+| [0011](0011-windows-clipboard-fixtures-and-extended-navigation.md) | Retry fixture locks; distinguish extended navigation from keypad input | Windows validation |
+| [0012](0012-bounded-image-capture-worker.md) | Reserve raw and output bytes before copying; preserve FIFO and privacy epochs | Windows performance |

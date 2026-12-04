@@ -23,6 +23,40 @@ fn pet() -> Pet {
 }
 
 #[test]
+fn opening_queue_from_hidden_menu_restores_the_previous_visible_level() {
+    for level in [0, 1] {
+        let mut p = pet();
+        p.set_window_level(level);
+        p.set_window_level(2);
+        p.apply_menu_action(MenuAction::OpenQueue);
+        assert_eq!(p.window_level(), level, "an explicit menu entry must be visible");
+        assert!(p.embedded_panel_open() && p.panel.queue_open);
+    }
+}
+
+#[test]
+fn history_mutations_publish_the_generation_at_the_action_not_the_next_poll() {
+    use std::sync::{atomic::{AtomicIsize, Ordering}, Arc};
+    let mut p = pet();
+    let sequence = Arc::new(AtomicIsize::new(10));
+    let reader = sequence.clone();
+    p.capture_boundary.install(&p.capture_epoch, move || reader.load(Ordering::Acquire));
+    p.on_copy("A".into(), None, None);
+    p.open_panel();
+    let id = p.clips.by_index(0).unwrap().id;
+    p.run_action(PanelAction::Delete(id));
+    let epoch = p.capture_epoch.load(Ordering::Acquire);
+    sequence.store(11, Ordering::Release); // B was copied strictly after Delete.
+    assert_eq!(p.capture_boundary.generation(epoch), Some(10));
+    p.apply_menu_action(MenuAction::ToggleCapture);
+    sequence.store(12, Ordering::Release);
+    p.apply_menu_action(MenuAction::ToggleCapture);
+    assert_eq!(p.capture_boundary.generation(p.capture_epoch.load(Ordering::Acquire)), Some(12));
+    p.apply_menu_action(MenuAction::SetRetention(7));
+    assert_eq!(p.capture_boundary.generation(p.capture_epoch.load(Ordering::Acquire)), Some(12));
+}
+
+#[test]
 fn illustrated_ragdoll_has_blue_eyes_and_floats_without_the_old_desk() {
     let mut p = pet();
     p.st.onboarded = true;
@@ -76,6 +110,47 @@ fn hunter_burst_collects_every_clip_but_keeps_only_one_pending_reaction() {
     for i in 0..20 { p.on_copy(format!("burst {i}"), None, None); }
     assert_eq!(p.clips.len(), 21);
     assert!(p.fish_queue.len() <= 1, "visual work is coalesced independently of captured clips");
+}
+
+#[test]
+fn every_cat_continuous_copy_burst_keeps_motion_smooth_and_finishes_its_latest_tail() {
+    let mut p = pet();
+    p.st.onboarded = true;
+    p.st.sound_mode = 0;
+    for kind in crate::cat::CatKind::ALL {
+        p.select_cat(kind).unwrap();
+        p.clips = ClipStore::default();
+        p.on_copy("start".into(), Some("First".into()), None);
+        p.advance();
+        // About 30 accepted clipboard notifications per second for two seconds,
+        // crossing animation boundaries rather than enqueueing in a single tick.
+        for i in 0..60 {
+            let before = p.fish.as_ref().map(|(badge, progress)| (badge.letter, *progress));
+            let source = if i == 59 { "Latest" } else { "Burst" };
+            p.on_copy(format!("burst {i}"), Some(source.into()), None);
+            assert_eq!(p.fish.as_ref().map(|(badge, progress)| (badge.letter, *progress)), before,
+                "{kind:?}: another copy must not replace or rewind the running motion");
+            p.last_tick -= std::time::Duration::from_millis(33);
+            p.advance();
+        }
+        assert_eq!(p.clips.len(), 61, "{kind:?}: decorative coalescing must not discard history");
+        let mut latest_seen = p.fish.as_ref().is_some_and(|(badge, _)| badge.letter == 'L');
+        let mut tail_starts = 0;
+        // All authored cycles are <=1.19s: the current remainder plus one full
+        // final reaction must finish within 2.64s, independent of the 60 copies.
+        for _ in 0..80 {
+            let was_idle = p.fish.is_none();
+            p.last_tick -= std::time::Duration::from_millis(33);
+            p.advance();
+            if let Some((badge, _)) = &p.fish {
+                latest_seen |= badge.letter == 'L';
+                tail_starts += usize::from(was_idle);
+            }
+        }
+        assert!(latest_seen, "{kind:?}: the latest pending source must represent the burst");
+        assert!(tail_starts <= 1, "{kind:?}: stopping copies must leave at most one pending reaction");
+        assert!(p.fish.is_none() && p.fish_queue.is_empty(), "{kind:?}: no per-copy replay backlog");
+    }
 }
 
 #[test]
@@ -183,10 +258,10 @@ fn capture_pause_ignores_copies() {
 fn find(entries: &[MenuEntry], action: MenuAction) -> Option<&MenuItem> {
     for e in entries {
         if let MenuEntry::Item(it) = e {
-            if it.action == Some(action) {
+            if it.action.as_ref() == Some(&action) {
                 return Some(it);
             }
-            if let Some(found) = find(&it.submenu, action) {
+            if let Some(found) = find(&it.submenu, action.clone()) {
                 return Some(found);
             }
         }
@@ -850,6 +925,32 @@ fn body_point(p: &Pet) -> (f32, f32) {
 }
 
 #[test]
+fn companion_controls_are_discoverable_without_affection_or_data_changes() {
+    for scale in 0..3 {
+        let mut p = pet();
+        p.set_scale_idx(scale);
+        p.take_window_shift();
+        let s = p.scale();
+        let original = p.cat_kind();
+        let choose = p.companion_action_at(50.0*s, 20.0*s).expect("visible cat button");
+        assert_eq!(choose, MenuAction::OpenCatPicker);
+        assert!(!p.cat_press(50.0*s, 20.0*s));
+        p.apply_menu_action(choose);
+        assert!(p.cat_picker.is_some());
+        assert!(p.affection.is_none() && p.clips.is_empty());
+        assert!(p.companion_action_at(50.0*s, 20.0*s).is_none());
+        p.panel_nav(NavKey::Right);
+        p.panel_nav(NavKey::Esc);
+        assert_eq!(p.cat_kind(), original, "browsing is not applying");
+        let action = p.companion_action_at(170.0*s, 20.0*s).unwrap();
+        assert_eq!(action, MenuAction::TogglePanel);
+        p.apply_menu_action(action);
+        assert!(p.embedded_panel_open());
+        assert!(p.affection.is_none() && p.clips.is_empty());
+    }
+}
+
+#[test]
 fn local_affection_requires_silhouette_press_release_and_no_logical_drag() {
     let mut p = pet();
     let (x,y) = body_point(&p);
@@ -867,6 +968,80 @@ fn local_affection_requires_silhouette_press_release_and_no_logical_drag() {
     p.open_panel();
     let layout = p.panel.layout();
     assert!(!p.cat_press(layout.card_x + 20., layout.card_y + 20.));
+}
+
+#[test]
+fn companion_hover_only_repaints_entry_changes_and_does_not_wake_the_cat() {
+    let mut p=pet();
+    p.st.onboarded=true;
+    p.sleep=1.0;
+    p.last_event=Instant::now()-std::time::Duration::from_secs(100);
+    p.blink_next=p.now_t()+60.0;
+    p.advance();
+    p.set_cursor(20.0,20.0);
+    assert!(p.advance(), "entering a button paints its hover once");
+    p.set_cursor(22.0,22.0);
+    assert!(!p.advance(), "moving within one button must not repaint continuously");
+    p.clear_cursor();
+    assert!(p.advance(), "leaving removes the highlight");
+    assert_eq!(p.sleep,1.0);
+    assert!(p.affection.is_none() && p.clips.is_empty());
+}
+
+#[test]
+fn gallery_preview_keys_take_precedence_over_retained_queue_view() {
+    let mut p=pet();
+    p.open_panel();
+    p.on_copy("retained synthetic queue".into(),None,None);
+    p.panel_nav(NavKey::QueueAdd);
+    p.panel_nav(NavKey::QueueView);
+    assert!(p.panel.queue_open);
+    p.open_cat_picker();
+    p.panel_char('4');
+    assert!((16..=19).contains(&p.cat_picker.as_ref().unwrap().frame()),
+        "a previous queue view must not swallow gallery preview commands");
+    p.panel_nav(NavKey::Esc);
+    assert_eq!(p.panel.queue.entries().len(),1,"preview/cancel preserves the queue");
+}
+
+#[test]
+fn editor_paste_updates_search_without_copying_or_submitting() {
+    let mut p=pet(); p.open_panel();
+    p.clips.add_copy("Receipt 123".into(),None);
+    assert!(p.panel_editor_paste("Rece\nipt"));
+    assert_eq!(p.panel.query,"Receipt");
+    assert!(p.panel.open && p.toast.is_none());
+    assert_eq!(p.clips.len(),1);
+    p.panel.query.clear();
+    p.panel_editor_paste(&"猫".repeat(300));
+    assert_eq!(p.panel.query.chars().count(),60,"keep the existing Unicode query limit");
+}
+
+#[test]
+fn editor_paste_rejects_closed_queue_and_gallery_surfaces() {
+    let mut p=pet();
+    assert!(!p.panel_editor_paste("ignored"));
+    p.open_panel(); p.clips.add_copy("retained".into(),None);
+    p.panel_nav(NavKey::QueueAdd); p.panel_nav(NavKey::QueueView);
+    assert!(!p.panel_editor_paste("ignored"));
+    p.panel_nav(NavKey::QueueView); p.open_cat_picker();
+    assert!(!p.panel_editor_paste("ignored"));
+    p.panel_nav(NavKey::Esc);
+    assert!(p.panel.query.is_empty());
+    assert_eq!(p.panel.queue.entries().len(),1);
+}
+
+#[test]
+fn editor_paste_replaces_selected_tag_draft_without_creating_a_clip() {
+    let mut p=pet(); p.open_panel();
+    p.clips.add_copy("tagged memory".into(),None);
+    p.panel_nav(NavKey::Tags); p.panel_char('x'); p.panel_nav(NavKey::SelectAll);
+    assert!(p.panel_editor_paste("work, 참고"));
+    p.panel_nav(NavKey::Enter);
+    let tags=&p.clips.by_index(0).unwrap().tags;
+    assert_eq!(tags.len(),2);
+    assert!(tags.contains(&"work".to_owned()) && tags.contains(&"참고".to_owned()));
+    assert_eq!(p.clips.len(),1);
 }
 
 #[test]
@@ -970,4 +1145,319 @@ fn affection_finishes_one_pending_response_and_copy_saves_during_it() {
     assert!(p.fish.is_some(), "deferred copy decorates after bounded affection");
     for _ in 0..40 { p.last_tick -= std::time::Duration::from_millis(100); p.advance(); }
     assert!(!p.advance(), "completed affection and copy settle without repaint");
+}
+
+#[test]
+fn privacy_rejects_excluded_text_and_image_without_feedback() {
+    let mut p = pet();
+    p.st = serde_json::from_str(r#"{"excluded_sources":["Private App"]}"#).unwrap();
+    p.on_copy("synthetic secret".into(), Some("PRIVATE APP".into()), None);
+    let pixels = tiny_skia::Pixmap::new(2, 2).unwrap();
+    let image = ClipImage::from_pixmap(&pixels).unwrap();
+    p.on_copy_image(image, Some("private app".into()), None);
+    assert!(p.clips.is_empty());
+    assert!(p.fish_queue.is_empty());
+    p.on_copy("ordinary".into(), Some("Editor".into()), None);
+    assert_eq!(p.clips.len(), 1);
+}
+
+#[test]
+fn privacy_legacy_settings_default_to_unlimited_capture() {
+    let settings: Persist = serde_json::from_str("{}").unwrap();
+    let json = serde_json::to_value(settings).unwrap();
+    assert_eq!(json["retention_days"], 0);
+    assert_eq!(json["excluded_sources"], serde_json::json!([]));
+}
+
+#[test]
+fn privacy_menu_keeps_existing_clips_and_restores_excluded_sources_after_clear() {
+    let mut p = pet();
+    p.on_copy("synthetic history".into(), Some("Editor".into()), None);
+    let toggle = MenuAction::ToggleExcludedSource("Editor".into());
+    assert!(!find(&p.build_menu("HK", false), toggle.clone()).unwrap().checked);
+    p.apply_menu_action(toggle.clone());
+    assert_eq!(p.clips.len(), 1);
+    p.clips.clear_unpinned();
+    assert!(find(&p.build_menu("HK", false), toggle.clone()).unwrap().checked);
+    p.apply_menu_action(toggle);
+    p.on_copy("allowed again".into(), Some("editor".into()), None);
+    assert_eq!(p.clips.len(), 1);
+}
+
+#[test]
+fn ordered_queue_keeps_rich_and_image_snapshots_rejects_mixed_combine() {
+    let mut p = pet();
+    p.open_panel();
+    let rich = RichFormats {
+        html: Some("<b>test</b>".into()),
+        rtf_b64: None,
+    };
+    p.on_copy_rich(
+        "test".into(),
+        Some("Writer".into()),
+        None,
+        Some(rich.clone()),
+    );
+    p.panel_nav(NavKey::QueueAdd);
+    let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
+    p.on_copy_image(image.clone(), Some("Paint".into()), None);
+    p.panel_nav(NavKey::QueueAdd);
+    p.panel_nav(NavKey::QueueView);
+    assert!(p.panel_nav(NavKey::QueueCombine).is_none());
+    assert_eq!(p.next_queue_pick().unwrap().formats, Some(rich));
+    p.finish_queue_pick(true);
+    assert_eq!(p.next_queue_pick().unwrap().image, Some(image.clone()));
+    p.finish_queue_pick(false);
+    assert_eq!(p.next_queue_pick().unwrap().image, Some(image));
+    p.finish_queue_pick(true);
+    assert!(p.next_queue_pick().is_none());
+    assert!(p.panel_nav(NavKey::QueueReplay).unwrap().image.is_some());
+}
+
+#[test]
+fn ordered_queue_invalidation_rejects_pending_output_and_history_eviction_keeps_snapshot() {
+    let mut p = pet();
+    p.open_panel();
+    p.on_copy("sensitive".into(), Some("Writer".into()), None);
+    p.panel_nav(NavKey::QueueAdd);
+    for i in 0..crate::clipboard::MAX_HISTORY {
+        p.clips.add_copy(format!("safe {i}"), None);
+    }
+    assert_eq!(p.next_queue_pick().unwrap().text, "sensitive");
+    p.apply_menu_action(MenuAction::ToggleExcludedSource("writer".into()));
+    assert!(!p.queue_output_valid());
+    p.finish_queue_pick(false);
+    assert!(p.next_queue_pick().is_none());
+    p.panel_nav(NavKey::QueueAdd);
+    p.run_action(PanelAction::Clear);
+    assert!(p.panel.queue.entries().is_empty());
+    p.on_copy("delete".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    let id = p.panel.queue.next().unwrap().id;
+    p.run_action(PanelAction::Delete(id));
+    assert!(p.next_queue_pick().is_none());
+}
+
+#[test]
+fn ordered_queue_retention_pin_and_explicit_pause_apply_to_snapshots() {
+    let mut p = pet();
+    let clip = |id, pinned| {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "text":"old", "source":null, "ts":1, "pinned":pinned
+        }))
+        .unwrap()
+    };
+    p.panel.queue.toggle(&clip(1, false));
+    p.panel.queue.toggle(&clip(2, true));
+    p.apply_menu_action(MenuAction::SetRetention(1));
+    assert_eq!(p.panel.queue.next().unwrap().id, 2);
+    p.apply_menu_action(MenuAction::ToggleCapture);
+    assert!(p.panel.queue.entries().is_empty());
+    assert!(p.next_queue_pick().is_none());
+}
+
+#[test]
+fn ordered_queue_bounds_and_staged_combination_are_stable() {
+    let mut p = pet();
+    p.open_panel();
+    for i in 0..=crate::paste_queue::PasteQueue::LIMIT {
+        p.on_copy(format!("line-{i}"), None, None);
+        p.panel_nav(NavKey::QueueAdd);
+    }
+    assert_eq!(
+        p.panel.queue.entries().len(),
+        crate::paste_queue::PasteQueue::LIMIT
+    );
+    p.panel_nav(NavKey::QueueView);
+    let pick = p.panel_nav(NavKey::QueueCombine).unwrap();
+    assert!(pick.plain_only && pick.queued);
+    assert_eq!(p.staged_queue_pick(true).unwrap(), pick);
+    p.panel_nav(NavKey::QueueReset);
+    assert!(p.staged_queue_pick(true).is_none());
+}
+
+#[test]
+fn ordered_queue_shortcut_presets_keep_legacy_panel_binding_untouched() {
+    let state: Persist = serde_json::from_str("{}").unwrap();
+    assert_eq!(state.queue_hotkey, 0);
+    let panel_hotkey = state.hotkey.clone();
+    let mut p = Pet::new(state);
+    p.open_panel();
+    p.panel_nav(NavKey::QueueView);
+    for key in ['K', 'L', 'J'] {
+        p.panel_nav(NavKey::QueueShortcut);
+        assert_eq!(crate::hotkey::queue_hotkey(p.st.queue_hotkey).key, key);
+        assert_eq!(p.st.hotkey, panel_hotkey);
+    }
+}
+
+#[test]
+fn successful_queue_output_clears_staged_target_and_previous_failure_feedback() {
+    let mut p = pet();
+    p.open_panel();
+    p.on_copy("first".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    p.on_copy("second".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    p.panel_nav(NavKey::QueueView);
+    assert!(p.panel_nav(NavKey::Enter).is_some());
+    p.queue_message(crate::i18n::QueueText::Target);
+    assert!(p.staged_queue_pick(false).is_some());
+    p.finish_queue_pick(true);
+    assert!(p.panel.queue_status.is_none(), "submitted output no longer awaits a target");
+    assert_eq!(p.panel.queue.pending_count(), 1);
+    assert!(p.next_queue_pick().is_some());
+    p.finish_queue_pick(false);
+    assert!(matches!(p.panel.queue_status, Some(crate::i18n::QueueText::Failed)));
+    assert_eq!(p.panel.queue.pending_count(), 1);
+    assert!(p.next_queue_pick().is_some());
+    p.finish_queue_pick(true);
+    assert!(p.panel.queue_status.is_none(), "a successful retry must clear its old failure");
+    assert_eq!(p.panel.queue.pending_count(), 0);
+}
+
+#[test]
+fn queue_hint_distinguishes_inactive_conflicted_and_completed_bindings() {
+    use crate::i18n::QueueText::*;
+    let mut p = pet();
+    p.open_panel();
+    p.queue_shortcut_failed();
+    assert!(matches!(p.panel.queue_shortcut_status(), QueueEmpty));
+    p.on_copy("shortcut progress".into(), None, None);
+    p.panel_nav(NavKey::QueueAdd);
+    assert!(matches!(p.panel.queue_shortcut_status(), ShortcutFailed));
+    p.panel.clear_queue_shortcut_conflict();
+    assert!(p.panel.queue_status.is_none());
+    assert!(matches!(p.panel.queue_shortcut_status(), NextKey));
+    assert!(p.next_queue_pick().is_some());
+    p.finish_queue_pick(true);
+    assert!(matches!(p.panel.queue_shortcut_status(), QueueCompleted));
+    assert_eq!(p.panel.queue.pending_count(), 0);
+    assert_eq!(p.panel.queue.entries().len(), 1);
+    p.panel_nav(NavKey::QueueView);
+    assert!(p.panel_nav(NavKey::QueueReplay).is_some());
+    p.finish_queue_pick(true);
+    assert_eq!(p.panel.queue.pending_count(), 0);
+}
+
+#[test]
+fn ocr_result_requires_eligible_source_and_copies_only_recognized_plain_text() {
+    let mut p = pet();
+    let image = ClipImage::from_pixmap(&Pixmap::new(3, 2).unwrap()).unwrap();
+    p.clips.add_image(image.clone(), Some("Paint".into()));
+    let clip = p.clips.visible("")[0].clone();
+    assert!(p.ocr_allowed(&clip));
+    p.apply_menu_action(MenuAction::ToggleExcludedSource("paint".into()));
+    assert!(!p.ocr_allowed(&clip));
+    p.apply_menu_action(MenuAction::ToggleExcludedSource("paint".into()));
+    p.apply_menu_action(MenuAction::ToggleCapture);
+    assert!(!p.ocr_allowed(&clip));
+    let pick = ClipPick::recognized_text("Receipt 12345");
+    assert_eq!(pick.text, "Receipt 12345");
+    assert!(pick.plain_only && !pick.queued && !pick.paste);
+    assert!(pick.image.is_none() && pick.formats.is_none());
+    assert_eq!(clip.image, Some(image));
+}
+
+#[test]
+fn recognition_request_identity_expires_before_any_completion_status() {
+    let mut p = pet();
+    let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
+    p.clips.add_image(image.clone(), Some("Paint".into()));
+    let clip = p.clips.visible("")[0];
+    let (id, generation) = (clip.id, clip.image_generation);
+    let epoch = p.capture_epoch.load(std::sync::atomic::Ordering::Acquire);
+    assert!(p.ocr_request_current(id, generation, epoch, &image));
+    p.clips.delete(id);
+    p.clips.undo_delete();
+    assert!(!p.ocr_request_current(id, generation, epoch, &image));
+    let generation = p.clips.get(id).unwrap().image_generation;
+    p.clips.add_image(image.clone(), None);
+    assert!(!p.ocr_request_current(id, generation, epoch, &image));
+    let generation = p.clips.get(id).unwrap().image_generation;
+    let wrong = ClipImage::from_pixmap(&Pixmap::new(1, 1).unwrap()).unwrap();
+    assert!(!p.ocr_request_current(id, generation, epoch, &wrong));
+    assert!(!p.ocr_request_current(id, generation, epoch.wrapping_add(1), &image));
+}
+
+#[test]
+fn closing_long_image_preview_returns_to_its_original_row_and_panel() {
+    for flyout in [true, false] {
+        let mut p = pet();
+        let image = ClipImage::from_pixmap(&Pixmap::new(3, 2).unwrap()).unwrap();
+        p.clips.add_image(image.clone(), None);
+        let clip = p.clips.visible("")[0];
+        let (id, generation) = (clip.id, clip.image_generation);
+        let text = "Artwork • 영수증\n".repeat(2000);
+        assert!(p.clips.set_ocr_text(id, generation, &image, text.clone()));
+        if flyout { p.open_flyout(); } else { p.open_panel(); }
+        p.clips.add_copy("another row".into(), None);
+        assert_ne!(p.panel.selected_id(&p.clips), Some(id));
+        assert!(p.restore_image_preview(id, generation, flyout));
+        assert_eq!(p.panel.selected_id(&p.clips), Some(id));
+        assert_eq!(p.flyout_open(), flyout);
+        assert_eq!(p.embedded_panel_open(), !flyout);
+        assert_eq!(p.clips.get(id).unwrap().ocr_text.as_deref(), Some(text.as_str()));
+        p.clips.delete(id);
+        p.clips.undo_delete();
+        assert!(!p.restore_image_preview(id, generation, flyout));
+    }
+}
+
+#[test]
+fn unpin_of_evicted_queued_row_revokes_replay_on_clear_or_expiry() {
+    for clear in [true, false] {
+        let mut p = pet();
+        p.open_panel();
+        p.on_copy("queued old pin".into(), None, None);
+        let id = p.panel.selected_id(&p.clips).unwrap();
+        p.run_action(PanelAction::TogglePin(id));
+        let mut snapshot = p.clips.get(id).unwrap().clone();
+        snapshot.ts = 1;
+        p.panel.queue.toggle(&snapshot);
+        p.next_queue_pick().unwrap();
+        p.finish_queue_pick(true);
+        for i in 0..crate::clipboard::MAX_HISTORY { p.clips.add_copy(format!("new {i}"), None); }
+        p.run_action(PanelAction::TogglePin(id));
+        assert!(p.clips.get(id).is_none());
+        if clear { p.run_action(PanelAction::Clear); }
+        else { p.apply_menu_action(MenuAction::SetRetention(1)); }
+        assert!(p.panel.queue.previous().is_none());
+    }
+}
+
+#[test]
+fn action_cutoff_prunes_deleted_and_live_rows_before_restore_or_pin() {
+    let mut p = pet();
+    p.st.retention_days = 1;
+    for text in ["pinned", "live", "deleted"] { p.clips.add_copy(text.into(), None); }
+    let ids = ["pinned", "live", "deleted"].map(|text| p.clips.visible(text)[0].id);
+    let ts = p.clips.get(ids[2]).unwrap().ts;
+    p.run_action_at(PanelAction::TogglePin(ids[0]), ts);
+    p.run_action_at(PanelAction::Delete(ids[0]), ts);
+    p.run_action_at(PanelAction::Delete(ids[2]), ts + 86_400);
+    p.run_action_at(PanelAction::Undo, ts + 86_401);
+    p.run_action_at(PanelAction::TogglePin(ids[1]), ts + 86_401);
+    assert!(p.clips.get(ids[0]).unwrap().pinned);
+    assert!(p.clips.get(ids[1]).is_none() && p.clips.get(ids[2]).is_none());
+    assert!(p.clips.undo_delete().is_none());
+}
+
+#[test]
+fn preview_reads_only_the_retained_generation_even_when_capture_is_paused() {
+    let mut p = pet();
+    let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
+    p.clips.add_image(image.clone(), Some("Paint".into()));
+    let clip = p.clips.visible("")[0];
+    let (id, generation, ts) = (clip.id, clip.image_generation, clip.ts);
+    p.clips.set_ocr_text(id, generation, &image, "receipt".into());
+    p.st.retention_days = 1;
+    p.apply_menu_action(MenuAction::ToggleExcludedSource("Paint".into()));
+    p.apply_menu_action(MenuAction::ToggleCapture);
+    assert_eq!(p.retained_ocr_text(id, generation, ts + 86_400), Some("receipt"));
+    assert_eq!(p.retained_ocr_text(id, generation, ts + 86_401), None);
+    p.clips.delete(id);
+    assert_eq!(p.retained_ocr_text(id, generation, ts), None);
+    p.clips.undo_delete();
+    assert_eq!(p.retained_ocr_text(id, generation, ts), None);
 }

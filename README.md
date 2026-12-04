@@ -15,6 +15,12 @@ ClipCat은 고양이 캐릭터와 클립보드 관리자를 하나로 묶은 데
 > 이 README는 개발 브랜치 `main`을 기준으로 합니다. 공개 릴리스에는
 > 아직 포함되지 않은 변경이 있을 수 있습니다. 차이는 [Unreleased](CHANGELOG.md#unreleased)를 확인하세요.
 
+## 클립 수집 설정
+
+Windows 트레이 또는 macOS 고양이 메뉴에서 **복사 수집에서 제외할 앱**을 열고 앱 이름을 선택하세요. 체크한 앱의 새 복사는 ClipCat에 저장되지 않습니다. 이미 저장한 항목은 직접 삭제할 수 있습니다. **고정하지 않은 항목 보관 기간**은 무기한, 1일, 7일, 30일 중 선택합니다. 고정 항목은 유지합니다.
+
+Linux 및 Windows portable에서는 패널을 닫고 `]`로 앱을 선택한 뒤 `E`로 제외 여부를 바꿉니다. `R`은 보관 기간을 순환합니다. 앱 식별은 운영체제가 제공하는 정보에 따릅니다. macOS는 복사 감지 시점의 전면 앱을 사용하므로 빠르게 앱을 바꾸면 다른 앱으로 표시될 수 있습니다. X11에서 소유 프로세스를 확인할 수 없으면 ClipCat이 되돌려 쓴 항목에도 고양이가 반응할 수 있습니다. 출처를 알 수 없는 복사나 웹사이트·암호 입력란은 앱별 제외로 구분할 수 없습니다. ClipCat 설정은 다른 앱이나 운영체제의 기록에 영향을 주지 않습니다.
+
 ## 만나볼 고양이
 
 | 랙돌 · Ragdoll | 샴 · Siamese | 봄베이 · Bombay | 먼치킨 · Munchkin |
@@ -31,7 +37,7 @@ Linux는 배경 카드가 표시되며, Windows 네이티브와 macOS는 투명 
 브리티시 쇼트헤어, 러시안 블루, 턱시도 무늬 고양이를 제공합니다.
 턱시도는 품종이 아닌 털 무늬입니다.
 
-메뉴의 **고양이 선택**에서 미리 보고 **함께하기**를 누르세요.
+고양이 화면의 **고양이 선택** 버튼에서 평상·복사 반응·수면·쓰다듬기를 미리 보고 **함께하기**를 누르세요.
 macOS·Linux에서는 고양이 창에 포커스를 준 뒤 `A`로도 열 수 있습니다.
 외형뿐 아니라 복사 반응·쓰다듬기·표정·수면 자세가 다르며,
 종류를 바꾸어도 클립보드 기록과 태그는 유지됩니다.
@@ -68,8 +74,8 @@ GitHub 로그인이 필요할 수 있으며 아티팩트 보관 기간은 30일�
 
 ### 첫 사용
 
-1. 다른 앱에서 텍스트를 복사합니다. 고양이가 반응하고 기록이 저장됩니다.
-2. 아래 OS별 단축키 또는 고양이 **가운데 클릭(휠클릭)**으로 클립보드를 엽니다.
+1. **고양이 선택** 버튼으로 함께할 고양이를 고르세요. 몸을 클릭하면 조용히 반응하고, 드래그하면 이동합니다.
+2. 다른 앱에서 텍스트를 복사하면 고양이가 반응하고 기록이 저장됩니다. 고양이 화면의 **클립보드** 버튼, 아래 OS별 단축키 또는 **가운데 클릭(휠클릭)**으로 기록을 엽니다.
 3. 검색어를 입력하고 원하는 항목을 선택합니다.
 
 | OS | 기본 전역 단축키 | 열리는 위치 |
@@ -100,12 +106,13 @@ Linux Wayland에서는 전역 단축키를 등록하지 못할 수 있으며,
 - **텍스트와 앱 검색** — 내용·출처 앱·태그를 검색합니다. 깔때기 버튼으로
   출처 앱 필터를 함께 적용할 수 있습니다.
 - **태그** — 항목의 `… → #` 또는 `Ctrl/Cmd+T`로 편집합니다.
+  검색창과 태그 편집창에는 `Ctrl/Cmd+V`로 텍스트를 붙여넣을 수 있습니다.
   공백이나 쉼표로 구분해 입력하고 `Enter`로 저장합니다. 항목당 최대 8개, 태그당 최대 24자입니다.
 - **서식 유지와 일반 텍스트** — Windows·macOS에서는 HTML/RTF 서식을 보존합니다.
   서식을 빼려면 항목의 텍스트 붙여넣기 동작 또는 `Ctrl/Cmd+Enter`를 사용하세요.
 - **이미지 기록** — **Windows 네이티브 전용**입니다. 복사한 PNG·지원 DIB 이미지를
   썸네일로 보고 다시 복사·붙여넣기합니다. 이미지에도 고정·태그를 적용할 수 있습니다.
-  파일 탐색기의 파일 복사나 OCR은 지원하지 않습니다.
+  이미지 행에서 F8로 글자를 인식해 검색할 수 있습니다. 파일 탐색기에서 복사한 파일 목록은 수집하지 않습니다.
 - **보기와 크기** — 카드/목록 보기를 전환하고 패널 헤더를 드래그해 이동하거나
   오른쪽 아래 모서리로 크기를 조절합니다. 설정은 다음 실행에도 유지됩니다.
 - **수집 일시정지** — 패널의 일시정지 버튼이나 설정 메뉴에서 수집을 멈춥니다.
@@ -119,7 +126,18 @@ Linux Wayland에서는 전역 단축키를 등록하지 못할 수 있으며,
 
 영문 대소문자는 구분하지 않습니다. 일반 검색은 태그 일부에도 일치하지만,
 `#tag`는 태그 전체가 일치해야 합니다.
+Windows 기본판에서 이미지 행을 선택한 후 **F8**을 누르면 설치된 Windows 인식 언어로 글자를 읽습니다. 같은 키로 재시도할 수 있습니다. 검색창에 인식된 단어를 입력하세요. **F9**로 인식 결과를 스크롤하거나 선택할 수 있습니다. Esc로 미리보기를 닫으면 같은 이미지 행으로 돌아갑니다. **F10**은 글자만 복사합니다. 이미지 행을 평소처럼 선택하면 원본 이미지를 복사합니다. Windows 글자 인식 기능 또는 해당 언어가 없으면 설정을 확인하세요.
+
 [태그·이미지 지원 형식과 저장 한도](docs/specs/clipboard-tags-images.md)
+
+### 순서대로 붙여넣기
+
+1. 기록 패널에서 방향키로 항목을 선택하고 **F3**을 누르세요. 마우스로는 원하는 행의 **…**를 누르고 **추가/제거**를 클릭하세요. 선택 순서대로 최대 16개까지 담을 수 있습니다.
+2. **대기열(F2)**에서 순서와 미리보기를 확인하세요. ↑/↓로 항목을 고르고 ←/→로 옮기세요. Delete는 한 항목을 제거하고 F4는 대기열을 비웁니다.
+3. 대상 창의 입력란을 클릭하고 **Ctrl+Alt+J**를 누를 때마다 한 항목이 붙여넣어집니다. macOS에서는 Control+Option+J입니다. F7을 누르거나 대기열의 단축키 표시를 클릭하면 마지막 키를 J, K, L 중에서 바꿀 수 있습니다. ▶ 표시가 다음 항목을 가리킵니다.
+4. 대기열에서 **다시(F5)**를 누르면 직전에 붙여넣은 항목을 다시 사용합니다. **합치기(F6)**는 텍스트 항목 전체를 줄바꿈으로 연결합니다. Linux X11과 Windows portable에서는 대상 창을 선택한 후 설정한 대기열 단축키로 실행하세요.
+
+대기열은 앱을 종료하면 사라집니다. 수집 일시정지는 대기열을 비우며, 출처 제외·명시적 삭제·보존 기간 만료 시 해당 항목도 제거됩니다. Wayland에서는 전역 순차 붙여넣기를 지원하지 않습니다. macOS에서 자동 붙여넣기를 사용하려면 손쉬운 사용 권한이 필요합니다.
 
 ### 자주 쓰는 조작
 
@@ -237,6 +255,24 @@ Rust 공통 코어와 Win32 / winit·softbuffer 백엔드를 사용합니다.
 
 ## English
 
+### Capture privacy
+
+In the Windows tray menu or macOS cat menu, select **Exclude copies from apps**, then check an observed application. Uncheck it to resume capture. Existing history stays available for manual deletion. **Keep unpinned clips** offers unlimited retention (default), 1 day, 7 days or 30 days. Expired entries also leave the undo history. Linux and Windows portable provide local shortcuts with the panel closed. Press `]` to select an application, `E` to toggle exclusion and `R` to cycle retention.
+
+Source identification is best effort. Windows uses the clipboard owner's executable, with the foreground app as a fallback. macOS samples the foreground app during clipboard polling. X11 reads the selection owner's application class when available. An unidentified source can still be captured. On X11, a clipboard restored by ClipCat may create a copy reaction if the server cannot verify the owner process. Exclusions apply to ClipCat history at the application level. Websites, password fields and OS clipboard history have separate privacy controls. Supported Windows and macOS privacy markers take precedence over the source name.
+
+Set `CLIPCAT_CONFIG_DIR` to a separate directory for an isolated profile. ClipCat skips legacy profile migration while this override is active.
+
+**Image text on native Windows.** Select an image and press F8 to recognize or retry using installed Windows OCR languages. Search for recognized words in history, press F9 to scroll or select the recognized text, then Esc to return to the same image. F10 copies its text. Selecting the row normally still copies the original image. Recognition runs only on request and needs an available Windows OCR engine.
+
+**Ordered paste.** In clipboard history, F3 adds or removes the selected row.
+F2 shows the queue. Use the arrows to select or reorder, Delete to remove,
+and F4 to clear. Focus the destination and press Ctrl+Alt+J (Control+Option+J
+on Mac) for each next item. F7 cycles the J, K and L presets. F5 replays the last successful item. F6 joins all
+text entries with newlines. On Linux X11 and Windows portable, focus the target
+and press the queue shortcut to complete a panel paste. Wayland has no global
+queue shortcut. Each session holds up to 16 entries.
+
 **A quiet desktop cat that keeps your clipboard close.** Copy text to feed your
 cat and save it locally. Search history, pin useful clips, add tags and copy them
 back. Pick from twelve companions, with distinct illustrations, copy reactions,
@@ -253,7 +289,10 @@ lag behind it; see [Unreleased](CHANGELOG.md#unreleased).
   copy and open `ClipCat.app`. Supports Apple Silicon and Intel, macOS 11+.
   Artifacts expire after 30 days and may require GitHub sign-in. Test apps are
   ad-hoc signed, not notarized; if blocked, allow this app in Privacy & Security.
-- **Open history:** `Win+Shift+V` on Windows, **`Control+Shift+V` on macOS**, or
+- **Meet your companion:** use **Choose cat** above the cat to preview idle, copy,
+  sleep and petting, then explicitly choose your friend. Click the cat to pet;
+  drag to move. Browsing or closing the gallery does not change your current cat.
+- **Open history:** use **Clipboard** above the cat, `Win+Shift+V` on Windows, **`Control+Shift+V` on macOS**, or
   `Super+Shift+V` on Linux X11. Middle-click opens the embedded panel. On portable,
   focus the cat and press `C`; `A` opens the cat gallery.
 - **Copy vs paste:** selecting a clip in the Windows native/macOS hotkey flyout
@@ -263,6 +302,7 @@ lag behind it; see [Unreleased](CHANGELOG.md#unreleased).
 - **Tags:** use `… → #` or `Ctrl/Cmd+T`, then Enter to save. Search `#work` for
   an exact tag, `#work #reference` for both, or `#work report` for tag plus text.
   Plain words also match partial tags; searches ignore case.
+  Search and tag editors also accept normal `Ctrl/Cmd+V` text paste.
 - **Formats:** Windows native/macOS preserve HTML/RTF; Linux uses plain text.
   `Ctrl/Cmd+Enter` pastes text without formatting. Image capture and copy-back
   are **Windows native only**. See [format limits](docs/specs/clipboard-tags-images.md).
