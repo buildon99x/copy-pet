@@ -17,7 +17,7 @@ impl CatArt {
         Self::load_subset(kind, 1)
     }
     pub fn load_preview(kind: CatKind) -> Result<Self, String> {
-        Self::load_subset(kind, 16)
+        Self::load_subset(kind, FRAME_COUNT)
     }
     fn load_subset(kind: CatKind, limit: usize) -> Result<Self, String> {
         let bytes: &[u8] = match kind {

@@ -101,11 +101,12 @@ class ProductionTests(unittest.TestCase):
         self.module.check('v1.1.0')
 
     def test_concurrent_ref_change_is_not_overwritten(self):
+        competing = self.commit('1.2.0')
         def competing_promotion(tag):
-            self.git('push', '-q', 'origin', self.new+':refs/heads/production')
+            self.git('push', '-q', 'origin', competing+':refs/heads/production')
         with patch.object(self.module, 'published', side_effect=competing_promotion):
             with self.assertRaises(RuntimeError):self.module.promote('v1.1.0')
-        self.assertEqual(self.production(), self.new)
+        self.assertEqual(self.production(), competing)
 
     def test_ready_accepts_current_production_and_same_tag_recovery(self):
         for tag in ['v1.0.0','v1.1.0']:
