@@ -1689,7 +1689,6 @@ fn spawn_clipboard_watcher(tx: Sender<ClipCapture>, suppress: Suppress, capture:
                 if let Some((previous, _, _)) = previous_read.as_ref().filter(|(_, name, p)| !p.allows(name.as_deref())) {
                     excluded_owner = Some(*previous);
                     last = None;
-                    previous_read = None;
                 }
                 if !snapshot.allows(source.as_deref()) {
                     // Clear the old comparison text, and resync this owner's
@@ -1754,6 +1753,10 @@ pub fn run() {
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + TICK));
     let _ = event_loop.run_app(&mut app);
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "x11_input_tests.rs"]
+mod x11_input_tests;
 
 #[cfg(test)]
 mod paste_tests {
