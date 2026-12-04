@@ -43,3 +43,21 @@ application. Activate that test-owned, unobscured EDIT with physical mouse
 movement/down/up and retain the original stable foreground/focus assertions.
 Demote only the fixture after activation. This exercises the actual paste target
 instead of making a background SetFocus look like a usable foreground editor.
+
+## Xvfb function-key levels (2026-12-05)
+
+The release-candidate X11 scenario showed an empty queue before any paste:
+`xdotool key --clearmodifiers F3/F2` emitted Alt with the requested function
+key. A private winit fixture reproduced physical F3, logical F3, repeat=false,
+modifiers=ALT. The app correctly rejected these modified commands.
+
+Keep that guard. `scripts/x11_test_key.py` chooses only the keymap's base-level
+function keys, checks that command modifiers are clear, and sends balanced
+XTest press/release events. The same fixture then creates both snapshots and
+opens the queue; real X11 next/replay/combine and held-chord tests pass. No
+shipping input diagnostics or global listeners are introduced. Assertions
+still verify exact target content and queue behavior.
+
+Windows Git's CRLF checkout also broke the Unix release-script fixtures under
+WSL while Git Bash accepted them. `*.sh text eol=lf` keeps one runnable script
+for both environments; the original three release tests remain unchanged.

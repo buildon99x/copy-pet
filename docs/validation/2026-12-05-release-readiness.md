@@ -51,11 +51,12 @@ an idempotent push, not a stale-lease rejection.
 | Updates/autostart | Policy/menu/unit coverage; no live installation or registry changes |
 
 Local results: **Native 267**, **Windows portable 260**, **Store library 228**,
-**Python 16** tests passed. Native = 228 library + 31 public-core E2E + 2 OCR +
+**Python 18** tests passed. Native = 228 library + 31 public-core E2E + 2 OCR +
 6 actual-desktop tests. Child-isolation reruns are not additional tests. Both
 release Clippy runs are warning-free.
 
 ```powershell
+$env:CLIPCAT_CONFIG_DIR='target/validation/release-readiness/test-profile'
 $env:CLIPCAT_TEST_DESKTOP='1'
 cargo test --locked --release --no-fail-fast -- --test-threads=1 --nocapture
 cargo test --locked --release --features portable --target-dir target/portable -- --test-threads=1
@@ -98,8 +99,24 @@ Raw logs, performance JSON/CSV, profiles and screenshots are under ignored
 `previews/` contains renderer output. Screenshots remain local because a
 transparent cat can include desktop content.
 
-macOS/Linux runtime results belong to the new branch's CI, not this Windows
-run. Painted controls still expose only a window to UI Automation; screen-reader
+The Windows results above are distinct from actual macOS/Linux verification:
+
+- Linux X11 CI passed **266 Rust tests** (228 library + 4 explicitly enabled
+  Xvfb tests + 31 core E2E + 3 release-script tests), build/Clippy, and actual
+  capture/search/ordered paste/replay/combine/held-chord/no-target scenarios.
+  The same checks and real target-editor flow also passed in a private WSL
+  Ubuntu 24.04 Xvfb session. No developer desktop clipboard was used there.
+- macOS CI passed **268 Rust tests** (234 library + 31 core E2E + 3 release
+  tests), five atlas-example tests, bilingual/density previews, a universal
+  package build, actual app capture/cat persistence and native rich/plain paste.
+  Runtime was macOS 26.7.2 arm64; Intel was cross-built, not runtime-tested.
+- Evidence is attached to [PR 95](https://github.com/buildon99x/copy-pet/pull/95).
+  These runs also exposed the Xvfb driver adding Alt to F keys. The base-level
+  XTest helper fixes that driver without weakening the app's modifier guard.
+  Shell LF checkout is enforced after unchanged Unix release tests failed on
+  Windows CRLF files mounted in WSL.
+
+Painted controls still expose only a window to UI Automation; screen-reader
 support is incomplete. Mixed DPI, high contrast, touch/motor accessibility,
 independent novice usability and long-term preference were
 not established locally. No claim of universal accessibility, all-app shortcut
