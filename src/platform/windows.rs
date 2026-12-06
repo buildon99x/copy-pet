@@ -11,8 +11,12 @@
 //! keyboard input (incl. IME-composed Hangul via WM_CHAR).
 
 use super::win_privacy::write_format;
-use crate::clip_image::{ClipImage, MAX_IMAGE_BYTES};
-use crate::clipboard::{b64_decode, b64_encode, RichFormats};
+use crate::clip_image::MAX_IMAGE_BYTES;
+#[cfg(test)]
+use crate::clip_image::ClipImage;
+use crate::clipboard::{b64_encode, RichFormats};
+#[cfg(test)]
+use crate::clipboard::b64_decode;
 use crate::hotkey::{self, Hotkey};
 use crate::i18n::{self, t, Lang, Msg};
 use crate::menu::MenuAction;
@@ -44,6 +48,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent,
+    IsWindowEnabled,
     UnregisterHotKey, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
 };
@@ -92,6 +97,8 @@ fn wz(s: &str) -> Vec<u16> {
 
 struct App {
     hwnd: HWND,
+    accessibility: Option<super::win_accessibility::Bridge>,
+    fly_accessibility: Option<super::win_accessibility::Bridge>,
     // surface
     mem_dc: HDC,
     dib: HBITMAP,
@@ -109,6 +116,9 @@ struct App {
     observed_clip: Option<super::win_privacy::ClipboardIdentity>,
     retry_capture: Option<(u32, u64)>,
     capture_worker: super::win_capture::Worker,
+    output_worker: super::win_output::Worker,
+    pending_output: Option<PendingOutput>,
+    output_serial: u64,
     close_requested: bool,
     // interaction
     mouse_down: bool,
@@ -146,6 +156,31 @@ struct App {
     /// A flyout header-move drag is in progress (moves the flyout window
     /// itself, not the card offset — the flyout position is ephemeral).
     fly_move: bool,
+}
+
+/// Immutable output intent. No retained full-resolution image copy lives here.
+struct PendingOutput {
+    serial: u64,
+    epoch: u64,
+    sequence: u32,
+    paste: bool,
+    target: Option<super::win_focus::PasteTarget>,
+    focus: Option<super::win_focus::PendingRestore>,
+    clip: (u64, u64),
+    queue_revision: Option<u64>,
+    deadline: std::time::Instant,
+    ready: Option<super::win_output::Prepared>,
+}
+
+fn output_clip_current(pet: &mut Pet, origin: (u64, u64), queue_revision: Option<u64>) -> bool {
+    let clip = if let Some(revision) = queue_revision {
+        if !pet.queue_output_valid() || revision != pet.panel.queue.revision() { return false; }
+        pet.panel.queue.entries().iter().find(|clip| clip.id == origin.0)
+    } else { pet.clips.get(origin.0) };
+    clip.is_some_and(|clip| clip.image_generation == origin.1 && clip.image.is_some()
+        && (queue_revision.is_none() || !clip.source.as_deref().is_some_and(|source| pet.st.excludes(source)))
+        && (clip.pinned || pet.st.retention_days == 0 || clip.ts >= crate::clipboard::now_ts()
+            .saturating_sub(u64::from(pet.st.retention_days) * 86_400)))
 }
 
 thread_local! {
@@ -194,6 +229,50 @@ fn hwnd_top_left(hwnd: HWND) -> (i32, i32) {
 }
 
 impl App {
+    unsafe fn accessibility_key(&mut self, hwnd: HWND, key: u16, repeat: bool) -> bool {
+        let ctrl = GetKeyState(0x11) < 0;
+        let shift = GetKeyState(0x10) < 0;
+        if GetKeyState(0x12) < 0 || GetKeyState(0x5b) < 0 || GetKeyState(0x5c) < 0 { return false; }
+        let bridge = if hwnd == self.flyout_hwnd { &mut self.fly_accessibility } else { &mut self.accessibility };
+        let Some(bridge) = bridge.as_mut() else { return false; };
+        let (handled, command) = bridge.key(&self.pet, key, ctrl, shift, repeat);
+        if let Some(command) = command {
+            let pick = self.pet.apply_accessibility_command(command);
+            if hwnd == self.flyout_hwnd { self.after_flyout_action(pick); }
+            else if let Some(pick) = pick { self.copy_back(pick); }
+        }
+        if handled { self.apply_size(); self.update_accessibility(); }
+        handled
+    }
+    fn update_accessibility(&mut self) {
+        if let Some(bridge) = self.accessibility.as_mut() { bridge.update(&self.pet); }
+        if let Some(bridge) = self.fly_accessibility.as_mut() { bridge.update(&self.pet); }
+    }
+
+    unsafe fn accessibility_actions(&mut self, hwnd: HWND) {
+        if self.ocr_preview_owner.is_some() || IsWindowEnabled(hwnd) == 0 {
+            if let Some(bridge) = self.accessibility.as_mut() { bridge.discard_requests(); }
+            if let Some(bridge) = self.fly_accessibility.as_mut() { bridge.discard_requests(); }
+            return;
+        }
+        // Bound work per dispatch even if an AT submits repeated requests.
+        for _ in 0..32 {
+            let bridge = if hwnd == self.flyout_hwnd { &mut self.fly_accessibility } else { &mut self.accessibility };
+            let command = bridge.as_mut().and_then(|bridge| bridge.command(&self.pet));
+            let Some(command) = command else { break; };
+            if !self.pet.panel_open() {
+                self.capture_paste_target();
+            }
+            if matches!(command, crate::accessibility::Command::Focus | crate::accessibility::Command::SelectClip(_) | crate::accessibility::Command::SelectQueue(_) | crate::accessibility::Command::BeginSearch | crate::accessibility::Command::BeginTags(_)) {
+                SetForegroundWindow(hwnd); SetFocus(hwnd);
+            }
+            let pick = self.pet.apply_accessibility_command(command);
+            if hwnd == self.flyout_hwnd { self.after_flyout_action(pick); }
+            else if let Some(pick) = pick { self.copy_back(pick); }
+            self.apply_size();
+        }
+        self.update_accessibility();
+    }
     fn window_pos(&self) -> (i32, i32) {
         hwnd_top_left(self.hwnd)
     }
@@ -222,7 +301,11 @@ impl App {
         self.output_pick(pick, true);
     }
 
-    fn output_pick(&mut self, pick: ClipPick, restore_panel_target: bool) {
+    fn output_pick(&mut self, mut pick: ClipPick, restore_panel_target: bool) {
+        // A later explicit choice supersedes an unfinished image, including
+        // a text choice. Never let slow conversion overwrite a newer output.
+        self.cancel_output(false);
+        if self.close_requested { return; }
         if pick.queued
             && (!self.pet.queue_output_valid()
                 || !self.paste_target.is_some_and(|target| target.valid())
@@ -232,19 +315,48 @@ impl App {
             self.pet.finish_queue_pick(false);
             return;
         }
+        if let Some(image) = pick.image.take() {
+            let epoch = self.pet.capture_epoch.load(std::sync::atomic::Ordering::Acquire);
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            let clip = pick.origin;
+            // Preserve the distinction between no captured destination (the
+            // ordinary history copy fallback) and a destination that became
+            // disabled/destroyed after selection. The latter must cancel.
+            let target = pick.paste.then_some(self.paste_target).flatten();
+            // Transfer foreground while our panel still owns it (LNR-0008).
+            // Completion may only paste if this exact control stays active.
+            let focus = target.filter(|_| restore_panel_target).and_then(super::win_focus::PendingRestore::begin);
+            let focused = target.is_none_or(|target| if restore_panel_target { focus.is_some() }
+                else { super::win_focus::PasteTarget::external() == Some(target) });
+            if let Some(clip) = clip.filter(|_| focused) {
+                self.output_serial = self.output_serial.wrapping_add(1);
+                self.pending_output = Some(PendingOutput {
+                    serial: self.output_serial,
+                    epoch,
+                    sequence,
+                    paste: pick.paste,
+                    target, focus, clip,
+                    queue_revision: pick.queued.then(|| self.pet.panel.queue.revision()),
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    ready: None,
+                });
+                self.output_worker.submit(self.output_serial, image);
+                self.pet.set_toast(t(self.pet.lang(), Msg::OutputPreparing).to_owned(), 5.0);
+            } else {
+                if pick.queued { self.pet.finish_queue_pick(false); }
+                self.pet.set_toast(t(self.pet.lang(), Msg::OutputCancelled).to_owned(), 3.0);
+            }
+            return;
+        }
         // A partial write still needs suppression. Paste needs a verified
         // current generation, and queued paste requires all requested formats.
         let write = unsafe {
-            if let Some(image) = &pick.image {
-                set_clipboard_image(self.hwnd, image)
-            } else {
-                set_clipboard_rich(
-                    self.hwnd,
-                    &pick.text,
-                    pick.formats.as_ref(),
-                    pick.plain_only,
-                )
-            }
+            set_clipboard_rich(
+                self.hwnd,
+                &pick.text,
+                pick.formats.as_ref(),
+                pick.plain_only,
+            )
         };
         let sequence = write.and_then(|write| write.acknowledge(&mut self.suppress_clip, pick.queued));
         let sent = pick.paste && sequence.is_some() && self.paste_target.is_some_and(|target| {
@@ -253,6 +365,79 @@ impl App {
         if pick.queued {
             self.pet.finish_queue_pick(sent);
         }
+    }
+
+    fn cancel_output(&mut self, notice: bool) {
+        self.output_worker.cancel();
+        if let Some(pending) = self.pending_output.take() {
+            if pending.queue_revision.is_some() { self.pet.finish_queue_pick(false); }
+            if notice {
+                self.pet.set_toast(t(self.pet.lang(), Msg::OutputCancelled).to_owned(), 3.0);
+            }
+        }
+    }
+
+    fn output_current(&mut self, pending: &PendingOutput) -> bool {
+        if self.close_requested
+            || pending.epoch != self.pet.capture_epoch.load(std::sync::atomic::Ordering::Acquire)
+            || pending.sequence != unsafe { GetClipboardSequenceNumber() }
+            || std::time::Instant::now() >= pending.deadline
+            || (pending.focus.is_none() && pending.target.is_some_and(|target| super::win_focus::PasteTarget::external() != Some(target)))
+        { return false; }
+        output_clip_current(&mut self.pet, pending.clip, pending.queue_revision)
+    }
+
+    fn poll_output(&mut self) {
+        let Some(mut pending) = self.pending_output.take() else { return; };
+        if let Some(focus) = pending.focus.as_mut() {
+            match focus.poll() {
+                super::win_focus::RestoreProgress::Ready => pending.focus = None,
+                super::win_focus::RestoreProgress::Cancelled => {
+                    self.pending_output = Some(pending);
+                    self.cancel_output(true);
+                    return;
+                }
+                super::win_focus::RestoreProgress::Pending => {}
+            }
+        }
+        if !self.output_current(&pending) {
+            self.pending_output = Some(pending);
+            self.cancel_output(true);
+            return;
+        }
+        if let Some((serial, result)) = self.output_worker.poll() {
+            if serial == pending.serial {
+                let Some(ready) = result else {
+                    if pending.queue_revision.is_some() { self.pet.finish_queue_pick(false); }
+                    self.pet.set_toast(t(self.pet.lang(), Msg::OutputFailed).to_owned(), 3.0);
+                    return;
+                };
+                pending.ready = Some(ready);
+            }
+        }
+        let Some(ready) = pending.ready.as_ref().filter(|_| pending.focus.is_none()) else {
+            self.pending_output = Some(pending);
+            return;
+        };
+        // Single nonblocking lock attempt per tick. Recheck sequence under the
+        // lock before emptying it; an intervening user copy cancels this intent.
+        let write = unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                self.pending_output = Some(pending);
+                return;
+            }
+            if !self.output_current(&pending) {
+                CloseClipboard();
+                self.pending_output = Some(pending);
+                self.cancel_output(true);
+                return;
+            }
+            write_prepared_image_open(self.hwnd, ready)
+        };
+        let sequence = write.and_then(|write| write.acknowledge(&mut self.suppress_clip, pending.queue_revision.is_some()));
+        let sent = sequence.is_some() && (!pending.paste || pending.target.is_none_or(|target| submit_paste(target, false, sequence).is_ok()));
+        if pending.queue_revision.is_some() { self.pet.finish_queue_pick(sent); }
+        self.pet.set_toast(t(self.pet.lang(), if sent { Msg::ToastCopied } else { Msg::OutputFailed }).to_owned(), 2.5);
     }
 
     /// Records the window to auto-paste into: the foreground window captured at
@@ -364,6 +549,7 @@ impl App {
     fn tick(&mut self) -> bool {
         self.poll_captures();
         self.poll_ocr();
+        self.poll_output();
         let redraw = self.pet.advance();
 
         // auto-update: surface a found release / a finished install
@@ -389,6 +575,7 @@ impl App {
         }
         if self.pet.window_level() != 2 && redraw {
             self.pet.render(&mut self.pm);
+            if let Some(bridge) = self.accessibility.as_mut() { bridge.draw_focus(&self.pet, &mut self.pm); }
             self.blit();
         }
         // the caret-anchored flyout paints into its own window (independent of
@@ -398,8 +585,10 @@ impl App {
                 unsafe { self.resize_flyout_surface() };
             }
             self.pet.render_flyout(&mut self.fly_pm);
+            if let Some(bridge) = self.fly_accessibility.as_mut() { bridge.draw_focus(&self.pet, &mut self.fly_pm); }
             self.flyout_blit(None);
         }
+        self.update_accessibility();
         false
     }
 
@@ -583,6 +772,12 @@ impl App {
             char::from_u32(unit as u32)
         };
         if let Some(c) = c {
+            let bridge = if self.pet.flyout_open() { &mut self.fly_accessibility } else { &mut self.accessibility };
+            if let Some(bridge) = bridge.as_mut() {
+                let (handled, command) = bridge.character(&self.pet, c);
+                if let Some(command) = command { self.pet.apply_accessibility_command(command); }
+                if handled { return; }
+            }
             self.pet.panel_char(c);
         }
     }
@@ -720,6 +915,7 @@ impl App {
 
     unsafe fn flyout_lbutton_down(&mut self, lp: LPARAM) {
         let (cx, cy) = self.client_xy(lp);
+        if let Some(bridge) = self.fly_accessibility.as_mut() { bridge.pointer(&self.pet, cx, cy); }
         if self.pet.panel_drag_start(cx, cy) {
             match self.pet.panel_drag_kind() {
                 Some(PanelDrag::Move) => {
@@ -1075,6 +1271,7 @@ unsafe fn copy_blob_open(handle: windows_sys::Win32::Foundation::HANDLE, size: u
 
 /// Prepare validated data before emptying the clipboard. PNG preserves alpha;
 /// CF_DIB supplies a broadly compatible bitmap fallback (including Paint).
+#[cfg(test)]
 unsafe fn set_clipboard_image(hwnd: HWND, image: &ClipImage) -> Option<super::win_privacy::WriteReceipt> {
     let dib = image.to_dib()?;
     let png = b64_decode(&image.png_b64)?;
@@ -1088,6 +1285,15 @@ unsafe fn set_clipboard_image(hwnd: HWND, image: &ClipImage) -> Option<super::wi
         return super::win_privacy::close_write(hwnd, crate::paste_queue::image_write_completeness(dib_ok, png_ok));
     }
     None
+}
+
+/// Caller holds the clipboard after validating the still-current output intent.
+unsafe fn write_prepared_image_open(hwnd: HWND, image: &super::win_output::Prepared) -> Option<super::win_privacy::WriteReceipt> {
+    if EmptyClipboard() == 0 { CloseClipboard(); return None; }
+    let dib_ok = write_format(8, &image.dib);
+    let atom = png_atom();
+    let png_ok = atom != 0 && write_format(atom, &image.png);
+    super::win_privacy::close_write(hwnd, crate::paste_queue::image_write_completeness(dib_ok, png_ok))
 }
 
 /// Replaces the clipboard with `text` (CF_UNICODETEXT, always), plus the
@@ -1938,7 +2144,15 @@ unsafe fn paste_workbench_editor(hwnd: HWND, key: WPARAM) -> bool {
         let text = read_unicode_open();
         CloseClipboard();
         if let Some(text) = text {
-            with_app(|a| a.pet.panel_editor_paste(&text));
+            with_app(|a| {
+                let bridge = if hwnd == a.flyout_hwnd { &mut a.fly_accessibility } else { &mut a.accessibility };
+                if let Some(bridge) = bridge.as_mut() {
+                    let (handled, command) = bridge.paste(&a.pet, &text);
+                    if let Some(command) = command { a.pet.apply_accessibility_command(command); }
+                    if handled { return; }
+                }
+                a.pet.panel_editor_paste(&text);
+            });
         }
         break;
     }
@@ -2041,6 +2255,7 @@ unsafe fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_SYSKEYDOWN if wp == 0x79 && GetKeyState(0x12) >= 0 && with_app(|a| a.pet.panel_open() && a.ocr_key(wp as u16)).unwrap_or(false) => 0,
         WM_KEYDOWN if wp == 0x78 && open_ocr_preview(hwnd) => 0,
         WM_KEYDOWN => {
+            if with_app(|a| a.accessibility_key(hwnd, wp as u16, lp as usize & (1 << 30) != 0)).unwrap_or(false) { return 0; }
             if with_app(|a| a.ocr_key(wp as u16)).unwrap_or(false) { return 0; }
             if paste_workbench_editor(hwnd, wp) {
                 return 0;
@@ -2123,6 +2338,12 @@ unsafe fn capture_notification(hwnd: HWND, seq: u32, epoch: u64) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_KEYDOWN && wp == 0x75 && GetKeyState(0x11) < 0 && lp as usize & (1 << 30) == 0
+        && with_app(|a| a.accessibility_key(hwnd, wp as u16, false)).unwrap_or(false) { return 0; }
+    if msg == super::win_accessibility::WM_ACCESSIBILITY {
+        with_app(|a| a.accessibility_actions(hwnd));
+        return 0;
+    }
     // Queue/OCR F-keys are literal single-press commands, not Ctrl+F4,
     // Shift+F10 or autorepeat. Modified keys retain ordinary Windows handling.
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && (0x71..=0x79).contains(&wp) {
@@ -2204,6 +2425,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             with_app(|a| {
                 let (cx, cy) = a.client_xy(lp);
+                if let Some(bridge) = a.accessibility.as_mut() { bridge.pointer(&a.pet, cx, cy); }
                 if let Some(action) = a.pet.companion_action_at(cx, cy) {
                     a.capture_paste_target();
                     a.pet.cancel_cat_press();
@@ -2355,6 +2577,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SYSKEYDOWN if wp == 0x79 && GetKeyState(0x12) >= 0 && with_app(|a| a.pet.panel_open() && a.ocr_key(wp as u16)).unwrap_or(false) => 0,
         WM_KEYDOWN if wp == 0x78 && open_ocr_preview(hwnd) => 0,
         WM_KEYDOWN => {
+            if with_app(|a| a.accessibility_key(hwnd, wp as u16, lp as usize & (1 << 30) != 0)).unwrap_or(false) { return 0; }
             if with_app(|a| a.pet.embedded_panel_open()).unwrap_or(false)
                 && paste_workbench_editor(hwnd, wp) {
                 return 0;
@@ -2438,6 +2661,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             RemoveClipboardFormatListener(hwnd);
             let ready = with_app(|a| {
                 a.close_requested = true;
+                a.cancel_output(false);
                 a.retry_capture = None;
                 a.poll_captures();
                 a.capture_worker.is_idle()
@@ -2647,6 +2871,8 @@ pub fn run() {
         let capture_worker = super::win_capture::Worker::new(pet.capture_epoch.clone());
         let app = App {
             hwnd,
+            accessibility: Some(super::win_accessibility::Bridge::new(hwnd, &pet, crate::accessibility::Surface::Companion)),
+            fly_accessibility: Some(super::win_accessibility::Bridge::new(flyout_hwnd, &pet, crate::accessibility::Surface::Flyout)),
             mem_dc,
             dib,
             bits,
@@ -2661,6 +2887,9 @@ pub fn run() {
             observed_clip: None,
             retry_capture: None,
             capture_worker,
+            output_worker: super::win_output::Worker::default(),
+            pending_output: None,
+            output_serial: 0,
             close_requested: false,
             mouse_down: false,
             drag_moved: false,
@@ -2709,6 +2938,45 @@ pub fn run() {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+
+    #[test]
+    fn image_output_history_origin_is_exact_and_preexisting_exclusions_still_allow_selection() {
+        let mut pet = Pet::new(Persist::default());
+        pet.clips = crate::clipboard::ClipStore::default();
+        let image = ClipImage::from_pixmap(&tiny_skia::Pixmap::new(2, 2).unwrap()).unwrap();
+        pet.clips.add_image(image.clone(), Some("Synthetic".into()));
+        let original = pet.clips.by_index(0).unwrap().clone();
+        pet.clips.delete(original.id);
+        pet.clips.add_image(image, Some("Synthetic".into()));
+        let chosen = pet.clips.by_index(0).unwrap().clone();
+        pet.clips.undo_delete();
+        let origin = (chosen.id, chosen.image_generation);
+        assert!(output_clip_current(&mut pet, origin, None));
+        pet.st.excluded_sources.push("Synthetic".into());
+        assert!(output_clip_current(&mut pet, origin, None), "preexisting exclusions control capture, not explicit access to saved history");
+        pet.clips.delete(chosen.id);
+        assert!(pet.clips.get(original.id).is_some());
+        assert!(!output_clip_current(&mut pet, origin, None), "identical image bytes in another row cannot authorize a stale selection");
+    }
+
+    #[test]
+    fn image_output_queue_snapshot_survives_history_eviction_but_not_queue_or_privacy_changes() {
+        let mut pet = Pet::new(Persist::default());
+        pet.clips = crate::clipboard::ClipStore::default();
+        let image = ClipImage::from_pixmap(&tiny_skia::Pixmap::new(2, 2).unwrap()).unwrap();
+        pet.clips.add_image(image, Some("Synthetic".into()));
+        let selected = pet.clips.by_index(0).unwrap().clone();
+        pet.panel.queue.toggle(&selected);
+        let origin = pet.next_queue_pick().unwrap().origin.unwrap();
+        let revision = pet.panel.queue.revision();
+        pet.clips.delete(selected.id); // Model capacity eviction, without a user revocation epoch.
+        assert!(output_clip_current(&mut pet, origin, Some(revision)), "queue owns its immutable snapshot independently of history capacity");
+        pet.st.excluded_sources.push("Synthetic".into());
+        assert!(!output_clip_current(&mut pet, origin, Some(revision)));
+        pet.st.excluded_sources.clear();
+        pet.panel.queue.clear();
+        assert!(!output_clip_current(&mut pet, origin, Some(revision)));
+    }
 
     #[test]
     fn real_hotkey_holder_refuses_competing_registration_then_releases_it() {

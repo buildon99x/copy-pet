@@ -518,6 +518,108 @@ fn draw_particle(cv: &mut Cv, p: &Particle) {
 
 // ---- clipboard panel --------------------------------------------------------
 
+pub(crate) const EDITOR_FONT: f32 = 1.8;
+
+/// The existing single-line editor viewport, also used by the selection overlay.
+/// A caret override keeps arbitrary Unicode caret positions visible; normal
+/// append-only rendering retains the original trailing-text window.
+pub(crate) struct EditorTextLayout<'a> {
+    pub viewport: pl::Rect,
+    pub text_x: f32,
+    pub text_y: f32,
+    pub visible: &'a str,
+    pub start: usize,
+    pub end: usize,
+    pub source_label: Option<String>,
+    pub source_width: f32,
+}
+impl EditorTextLayout<'_> {
+    pub fn x_at(&self, index: usize) -> f32 {
+        let index = index.clamp(self.start, self.end) - self.start;
+        let byte = self
+            .visible
+            .char_indices()
+            .nth(index)
+            .map_or(self.visible.len(), |(byte, _)| byte);
+        self.text_x + sysfont::measure(&self.visible[..byte], EDITOR_FONT)
+    }
+}
+pub(crate) fn editor_text_layout(panel: &Panel, caret: Option<usize>) -> EditorTextLayout<'_> {
+    let l = panel.active_layout();
+    let source_label = panel
+        .source
+        .as_ref()
+        .filter(|_| panel.tag_edit.is_none())
+        .map(|source| sysfont::truncate_to_width(source, 1.4, 90.0));
+    let source_width = source_label
+        .as_ref()
+        .map_or(0.0, |label| sysfont::measure(label, 1.4) + 18.0);
+    let text_x = l.search_x
+        + 23.0
+        + if source_label.is_some() {
+            source_width + 4.0
+        } else {
+            0.0
+        };
+    let text_y = l.search_y + (l.search_h - 7.0 * EDITOR_FONT) / 2.0;
+    let right = l.search_x + l.search_w - 8.0;
+    let viewport = pl::Rect {
+        x: text_x - 3.0,
+        y: l.search_y + 2.0,
+        w: (right - text_x + 3.0).max(0.0),
+        h: (l.search_h - 4.0).max(0.0),
+    };
+    let query = panel
+        .tag_edit
+        .as_ref()
+        .map_or(panel.query.as_str(), |(_, draft)| draft.as_str());
+    // UI entry points already cap searches at 60 and drafts at 256 scalars.
+    // Keep geometry bounded even when offline callers construct larger drafts.
+    let bounded = query
+        .char_indices()
+        .nth(256)
+        .map_or(query.len(), |(byte, _)| byte);
+    let query = &query[..bounded];
+    let len = query.chars().count();
+    let caret = caret.unwrap_or(len).min(len);
+    let caret_byte = query
+        .char_indices()
+        .nth(caret)
+        .map_or(query.len(), |(byte, _)| byte);
+    let available = (right - text_x - 6.0).max(0.0);
+    let mut start = 0;
+    let mut start_byte = 0;
+    let mut width = sysfont::measure(&query[..caret_byte], EDITOR_FONT);
+    while start < caret && width > available {
+        let next = start_byte + query[start_byte..].chars().next().unwrap().len_utf8();
+        width = (width - sysfont::measure(&query[start_byte..next], EDITOR_FONT)).max(0.0);
+        start_byte = next;
+        start += 1;
+    }
+    let mut end = caret;
+    let mut end_byte = caret_byte;
+    for c in query[caret_byte..].chars() {
+        let next = end_byte + c.len_utf8();
+        let advance = sysfont::measure(&query[end_byte..next], EDITOR_FONT);
+        if width + advance > available {
+            break;
+        }
+        width += advance;
+        end += 1;
+        end_byte = next;
+    }
+    EditorTextLayout {
+        viewport,
+        text_x,
+        text_y,
+        visible: &query[start_byte..end_byte],
+        start,
+        end,
+        source_label,
+        source_width,
+    }
+}
+
 /// Everything the panel needs to draw one frame.
 pub struct PanelView<'a> {
     pub panel: &'a Panel,
@@ -634,6 +736,15 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
                     1.55,
                     if v.panel.queue.is_completed(entry.id) { TEXT_DIM } else { TEXT },
                 );
+            }
+            let rows = ((lt.footer_y - 46.0 - lt.rows_y) / 22.0).max(1.0) as usize;
+            if entries.len() > rows {
+                let track_h = rows as f32 * 22.0 - 4.0;
+                let tx = lt.card_x + lt.card_w - 7.0;
+                cv.fill(&round_rect(tx, lt.rows_y + 2.0, 3.5, track_h, 1.7), fade(OUTLINE, 0.12));
+                let thumb_h = (track_h * rows as f32 / entries.len() as f32).max(16.0);
+                let y = lt.rows_y + 2.0 + (track_h - thumb_h) * v.panel.queue_start() as f32 / (entries.len() - rows) as f32;
+                cv.fill(&round_rect(tx, y, 3.5, thumb_h, 1.7), fade(OUTLINE, 0.5));
             }
             if let Some(status) = v.panel.queue_status.or_else(|| v.panel.queue_target_pending.then_some(i18n::QueueText::Target)) {
                 let text = if matches!(status, i18n::QueueText::Target) {
@@ -806,22 +917,22 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     let scy = sy + sh / 2.0;
     cv.stroke(&oval(sx + 10.0, scy - 1.5, 3.6, 3.6), TEXT_DIM, 1.8);
     cv.line(&[(sx + 13.2, scy + 1.5), (sx + 16.2, scy + 4.5)], TEXT_DIM, 1.8);
-    let mut qx = sx + 23.0;
+    let editor_layout=editor_text_layout(v.panel,None);
+    let qx = sx + 23.0;
     // active source filter: a chip inside the search box; query starts after
     if let Some(src) = v.panel.source.as_ref().filter(|_| v.panel.tag_edit.is_none()) {
         let dot = source_color(src);
-        let label = sysfont::truncate_to_width(src, 1.4, 90.0);
-        let cw = sysfont::measure(&label, 1.4) + 18.0;
+        let label = editor_layout.source_label.as_deref().unwrap_or("");
+        let cw = editor_layout.source_width;
         let chip = round_rect(qx - 2.0, sy + 3.0, cw, sh - 6.0, 7.0);
         cv.fill(&chip, (208, 228, 248, 255));
         cv.stroke(&chip, fade(OUTLINE, 0.45), 1.2);
         cv.fill(&oval(qx + 4.5, scy, 2.6, 2.6), (dot.0, dot.1, dot.2, 255));
-        cv.ui_text(&label, qx + 10.0, sy + 5.0, 1.4, TEXT);
-        qx += cw + 4.0;
+        cv.ui_text(label, qx + 10.0, sy + 5.0, 1.4, TEXT);
     }
-    let qmax = sx + sw - 8.0 - qx;
-    let qpx = 1.8;
-    let qy = sy + (sh - 7.0 * qpx) / 2.0;
+    let qx=editor_layout.text_x;
+    let qpx = EDITOR_FONT;
+    let qy = editor_layout.text_y;
     let query = v.panel.tag_edit.as_ref().map_or(v.panel.query.as_str(), |(_, draft)| draft.as_str());
     if query.is_empty() {
         cv.ui_text(t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditHint } else { Msg::SearchHint }), qx, qy, qpx, TEXT_DIM);
@@ -829,16 +940,7 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
             cv.fill(&round_rect(qx - 3.0, sy + 3.0, 1.6, sh - 6.0, 0.8), fade(TEXT, 0.7));
         }
     } else {
-        // show the tail of long queries
-        let mut q: &str = query;
-        // `!q.is_empty()` guards the terminal case: once q is empty,
-        // measure("") == 0 would still exceed a negative `qmax - 6.0` (a very
-        // narrow search box), spinning the render thread forever.
-        while !q.is_empty() && sysfont::measure(q, qpx) > qmax - 6.0 {
-            let mut it = q.chars();
-            it.next();
-            q = it.as_str();
-        }
+        let q=editor_layout.visible;
         if v.panel.tag_edit.is_some() && v.panel.tag_select_all {
             cv.fill(&round_rect(qx-1.0, sy+2.0, sysfont::measure(q,qpx)+2.0, sh-4.0, 2.0), (176,207,246,255));
         }

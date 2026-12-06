@@ -913,3 +913,109 @@ fn large_image_capture_keeps_the_desktop_message_loop_responsive() {
         assert_eq!(missed, 0, "large image conversion blocked the actual UI message loop; max={max_ms:.2}ms");
     }
 }
+
+#[test]
+fn large_image_output_is_responsive_preserves_formats_and_cancels_after_a_new_copy() {
+    let Some(_desktop) = desktop_session() else { return; };
+    let mut pixels = tiny_skia::Pixmap::new(2048, 1536).unwrap();
+    let mut random = 0x87654321u32;
+    for pixel in pixels.data_mut().chunks_exact_mut(4) {
+        for channel in &mut pixel[..3] {
+            random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+            *channel = (random & 63) as u8 * 4;
+        }
+        pixel[3] = 255;
+    }
+    let image = ClipImage::from_pixmap(&pixels).unwrap();
+    let expected_png = clipcat::clipboard::b64_decode(&image.png_b64).unwrap();
+    let mut fixture = launch(vec![json!({"id":1,"source":"Synthetic","text":"",
+        "ts":1,"pinned":true,"image":image})]);
+    unsafe {
+        let main = main_window(&mut fixture);
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let owner = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
+            HWND_MESSAGE, null_mut(), null_mut(), std::ptr::null());
+        assert!(!owner.is_null());
+        let png_name: Vec<u16> = "PNG".encode_utf16().chain(Some(0)).collect();
+        let png_atom = RegisterClipboardFormatW(png_name.as_ptr());
+        let open_panel = || {
+            send(main, WM_MBUTTONUP, 0, 0);
+            wait("image output embedded panel", ||
+                (GetWindowLongW(main, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0).then_some(()));
+            send(main, WM_KEYDOWN, 0x24, 0); // Home: immutable image row.
+        };
+        open_panel();
+        PostMessageW(main, WM_KEYDOWN, VK_RETURN as usize, 0);
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut missed = 0;
+        let mut max_ms = 0.0f64;
+        while Instant::now() < until {
+            let began = Instant::now();
+            let mut result = 0;
+            let responded = SendMessageTimeoutW(main, WM_NULL, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &mut result) != 0;
+            max_ms = max_ms.max(began.elapsed().as_secs_f64() * 1000.0);
+            missed += usize::from(!responded);
+            thread::sleep(Duration::from_millis(5));
+        }
+        wait("prepared PNG and DIB output", || {
+            if GetClipboardOwner() != main || OpenClipboard(null_mut()) == 0 { return None; }
+            let valid = (|| {
+                let png = GetClipboardData(png_atom);
+                let dib = GetClipboardData(8);
+                if png.is_null() || dib.is_null() || GlobalSize(png) < expected_png.len() || GlobalSize(dib) < 40 { return false; }
+                let png_ptr = GlobalLock(png);
+                let dib_ptr = GlobalLock(dib);
+                let same = !png_ptr.is_null() && !dib_ptr.is_null()
+                    && std::slice::from_raw_parts(png_ptr.cast::<u8>(), expected_png.len()) == expected_png
+                    && std::slice::from_raw_parts(dib_ptr.cast::<u8>().add(4), 8) == [0, 8, 0, 0, 0, 6, 0, 0];
+                if !png_ptr.is_null() { GlobalUnlock(png); }
+                if !dib_ptr.is_null() { GlobalUnlock(dib); }
+                same
+            })();
+            CloseClipboard();
+            valid.then_some(())
+        });
+        send(main, WM_QUERYENDSESSION, 0, 0);
+        let history: serde_json::Value = serde_json::from_slice(&fs::read(fixture.dir.join("clips.json")).unwrap()).unwrap();
+        assert_eq!(history["clips"].as_array().unwrap().len(), 1, "output must be suppressed instead of recaptured");
+
+        // Hold the clipboard across request submission, then publish a newer
+        // synthetic copy. No worker result can overwrite this new generation.
+        open_panel();
+        wait("output cancellation fixture clipboard lock", || (OpenClipboard(owner) != 0).then_some(()));
+        send(main, WM_KEYDOWN, VK_RETURN as usize, 0);
+        let sentinel: Vec<u16> = "synthetic copy supersedes pending image".encode_utf16().chain(Some(0)).collect();
+        let data = GlobalAlloc(GMEM_MOVEABLE, sentinel.len() * 2);
+        assert!(!data.is_null());
+        let ptr = GlobalLock(data);
+        assert!(!ptr.is_null());
+        std::ptr::copy_nonoverlapping(sentinel.as_ptr(), ptr.cast(), sentinel.len());
+        GlobalUnlock(data);
+        assert_ne!(EmptyClipboard(), 0);
+        assert!(!SetClipboardData(13, data).is_null());
+        assert_ne!(CloseClipboard(), 0);
+        let cancelled_sequence = GetClipboardSequenceNumber();
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            send(main, WM_NULL, 0, 0);
+            assert_eq!(GetClipboardSequenceNumber(), cancelled_sequence, "revoked image overwrote the newer copy");
+            assert_eq!(GetClipboardOwner(), owner);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(clipboard_is(owner, "synthetic copy supersedes pending image"));
+        if let Some(dir) = std::env::var_os("CLIPCAT_PERF_EVIDENCE") {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(PathBuf::from(dir).join("large-image-output.json"),
+                json!({"width":2048,"height":1536,"ui_reply_budget_ms":100,
+                    "max_ui_reply_ms":max_ms,"missed_replies":missed,
+                    "png_exact":true,"dib_dimensions_exact":true,"self_copy_suppressed":true,
+                    "new_copy_cancels_pending_output":true}).to_string()).unwrap();
+        }
+        println!("large image output heartbeat: max_ms={max_ms:.2}, missed_100ms={missed}");
+        DestroyWindow(owner);
+        PostMessageW(main, WM_CLOSE, 0, 0);
+        assert!(wait("image output app exit", || fixture.child.try_wait().unwrap()).success());
+        assert_eq!(missed, 0, "large image output blocked actual UI message dispatch; max={max_ms:.2}ms");
+    }
+}

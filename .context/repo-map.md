@@ -10,6 +10,7 @@ src/
   main.rs              thin entry → clipcat::platform::run()
   brand_icon.rs        selected C icon foreground composition; embedded 256px derivative
   lib.rs               module wiring
+  accessibility.rs     bounded visible semantics, stable identities, Unicode editing and local actions
   pet.rs               Pet: platform-agnostic simulation, fish animation,
                        clip/panel orchestration + scene building
   ai_workbench.rs      legacy local project/draft compatibility; no app UI entry points

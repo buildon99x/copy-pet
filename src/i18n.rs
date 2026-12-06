@@ -42,6 +42,36 @@ impl Lang {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum AccessibilityText {
+    Copy, PetCat, ScrollHistory, ScrollQueue, KeyboardMode, More, PasteText, Delete, Tags, Search, SourceAll, ListView, CardView,
+    QueuePending, QueueDone, ChangeShortcut, Companion, Undo,
+}
+pub fn accessibility(lang: Lang, text: AccessibilityText) -> &'static str {
+    use AccessibilityText::*;
+    let (en, ko) = match text {
+        Copy => ("Copy clip", "클립 복사"),
+        PetCat => ("Pet the cat", "고양이 쓰다듬기"),
+        ScrollHistory => ("Scroll clipboard history", "클립보드 기록 스크롤"),
+        ScrollQueue => ("Scroll queue", "대기열 스크롤"),
+        KeyboardMode => ("Ctrl+F6 controls · Tab/Shift+Tab moves focus · Enter activates · Esc exits", "Ctrl+F6 컨트롤 탐색 · Tab/Shift+Tab 초점 이동 · Enter 실행 · Esc 종료"),
+        More => ("More actions", "추가 동작"),
+        PasteText => ("Paste as plain text", "일반 텍스트로 붙여넣기"),
+        Delete => ("Delete clip", "클립 삭제"),
+        Tags => ("Edit tags", "태그 편집"),
+        Search => ("Search clipboard history", "클립보드 기록 검색"),
+        SourceAll => ("All sources", "모든 앱"),
+        ListView => ("List view", "목록 보기"),
+        CardView => ("Card view", "카드 보기"),
+        QueuePending => ("Pending", "대기 중"),
+        QueueDone => ("Completed", "완료"),
+        ChangeShortcut => ("Change shortcut", "단축키 변경"),
+        Companion => ("ClipCat companion", "ClipCat 고양이 동반자"),
+        Undo => ("Undo deletion", "삭제 취소"),
+    };
+    match lang { Lang::En => en, Lang::Ko => ko }
+}
+
 /// Every fixed UI string. Formatted strings get helper fns below.
 #[derive(Clone, Copy)]
 pub enum Msg {
@@ -100,6 +130,9 @@ pub enum Msg {
     MenuAutoClose,
     MenuPasteOnSelect,
     ToastCopied,
+    OutputPreparing,
+    OutputCancelled,
+    OutputFailed,
     ToastPasteOn,
     ToastPasteOff,
     ToastDeleted,
@@ -231,14 +264,20 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         (PausedEmpty, Lang::Ko) => "클립 수집을 잠시 멈췄어요",
         (PausedHelp, Lang::En) => "Use Resume above to collect new clips.",
         (PausedHelp, Lang::Ko) => "상단 재개 버튼으로 수집을 시작하세요.",
-        (FooterKeys, Lang::En) => "^T TAGS | ENTER COPY | ^ENTER TEXT | ^0-9 QUICK | DEL DELETE | ^Z UNDO | ^P PIN | TAB APP",
-        (FooterKeys, Lang::Ko) => "^T 태그 | Enter 복사 | ^Enter 텍스트 | ^0-9 바로 복사 | Del 삭제 | ^Z 복구 | ^P 고정 | Tab 앱별",
+        (FooterKeys, Lang::En) => "^F6 CONTROLS | ^T TAGS | ENTER COPY | ^ENTER TEXT | ^0-9 QUICK | DEL DELETE | ^Z UNDO | ^P PIN | TAB APP",
+        (FooterKeys, Lang::Ko) => "^F6 컨트롤 탐색 | ^T 태그 | Enter 복사 | ^Enter 텍스트 | ^0-9 바로 복사 | Del 삭제 | ^Z 복구 | ^P 고정 | Tab 앱별",
         (MenuAutoClose, Lang::En) => "Close panel after copy",
         (MenuAutoClose, Lang::Ko) => "복사 후 패널 자동 닫기",
         (MenuPasteOnSelect, Lang::En) => "Embedded panel: paste on select",
         (MenuPasteOnSelect, Lang::Ko) => "내장 패널: 선택 시 바로 붙여넣기",
         (ToastCopied, Lang::En) => "COPIED!",
         (ToastCopied, Lang::Ko) => "복사됨!",
+        (OutputPreparing, Lang::En) => "Preparing image…",
+        (OutputPreparing, Lang::Ko) => "이미지 준비 중…",
+        (OutputCancelled, Lang::En) => "Image output cancelled: clipboard or destination changed",
+        (OutputCancelled, Lang::Ko) => "클립보드 또는 대상이 바뀌어 이미지 출력을 취소했어요",
+        (OutputFailed, Lang::En) => "Could not prepare image. Try again.",
+        (OutputFailed, Lang::Ko) => "이미지를 준비하지 못했어요. 다시 시도해 주세요",
         (ToastPasteOn, Lang::En) => "EMBEDDED AUTO-PASTE ON",
         (ToastPasteOn, Lang::Ko) => "내장 패널 자동 붙여넣기 켜짐",
         (ToastPasteOff, Lang::En) => "EMBEDDED AUTO-PASTE OFF",

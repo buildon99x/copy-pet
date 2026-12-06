@@ -23,6 +23,60 @@ fn pet() -> Pet {
 }
 
 #[test]
+fn image_picks_carry_selected_row_identity_when_deleted_copies_are_restored() {
+    let mut p = pet();
+    let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
+    p.clips.add_image(image.clone(), Some("Synthetic A".into()));
+    let first = p.clips.by_index(0).unwrap().id;
+    p.clips.delete(first);
+    p.clips.add_image(image, Some("Synthetic B".into()));
+    let selected = p.clips.by_index(0).unwrap().clone();
+    p.clips.undo_delete();
+    assert_eq!(p.clips.len(), 2);
+    assert_eq!(p.clips.by_index(0).unwrap().id, first, "restored identical image precedes the chosen row");
+    p.open_panel();
+    let pick = p.run_action(PanelAction::Copy(selected.id)).unwrap();
+    assert_eq!(pick.origin, Some((selected.id, selected.image_generation)), "image bytes cannot identify the selected history row");
+    p.panel.queue.toggle(&selected);
+    let queued = p.next_queue_pick().unwrap();
+    assert_eq!(queued.origin, Some((selected.id, selected.image_generation)), "queued output must retain its snapshot identity");
+}
+
+#[test]
+fn accessibility_commands_preserve_paste_and_editor_contracts() {
+    use crate::accessibility::Command as A;
+    let mut p = pet();
+    p.on_copy("한글 🐱".into(), None, None);
+    p.open_panel();
+    let id = p.panel.selected_id(&p.clips).unwrap();
+    p.apply_accessibility_command(A::BeginTags(id));
+    p.apply_accessibility_command(A::SetTagsDraft { id, value: "work, 고양이".into() });
+    p.apply_accessibility_command(A::Navigation(NavKey::Enter));
+    assert_eq!(p.clips.get(id).unwrap().tags, vec!["work", "고양이"]);
+    p.apply_accessibility_command(A::SetSearch("한글".into()));
+    assert_eq!(p.panel.query, "한글");
+    let pick = p.apply_accessibility_command(A::PasteText(id)).unwrap();
+    assert_eq!(pick.text, "한글 🐱");
+    assert!(pick.paste && pick.plain_only);
+}
+
+#[test]
+fn accessibility_clear_requires_confirmation_and_deleted_rows_are_inert() {
+    use crate::accessibility::Command as A;
+    let mut p = pet();
+    p.on_copy("synthetic".into(), None, None);
+    p.open_panel();
+    let id = p.panel.selected_id(&p.clips).unwrap();
+    p.apply_accessibility_command(A::ClearHistory);
+    assert!(p.clips.get(id).is_some());
+    p.apply_accessibility_command(A::ClearHistory);
+    assert!(p.clips.get(id).is_none());
+    assert!(p.apply_accessibility_command(A::Copy(id)).is_none());
+    p.apply_accessibility_command(A::BeginTags(id));
+    assert!(p.panel.tag_edit.is_none());
+}
+
+#[test]
 fn opening_queue_from_hidden_menu_restores_the_previous_visible_level() {
     for level in [0, 1] {
         let mut p = pet();

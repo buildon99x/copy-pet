@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from x11_test_key import press_function_key
 
@@ -16,7 +17,11 @@ from x11_test_key import press_function_key
 def main():
     if sys.platform != "linux" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Run only on an ephemeral Linux CI runner under Xvfb.")
-    output = Path(os.environ["RUNNER_TEMP"]) / "clipcat-linux-validation"
+    evidence = Path(os.environ["RUNNER_TEMP"]) / "clipcat-linux-validation"
+    evidence.mkdir(parents=True, exist_ok=True)
+    # Repeated local/CI attempts must not accept a previous target's readiness
+    # file or persisted profile. Preserve each attempt as separate evidence.
+    output = Path(tempfile.mkdtemp(prefix="run-", dir=evidence))
     profile = output / "profile"
     profile.mkdir(parents=True, exist_ok=True)
     (profile / "state.json").write_text(json.dumps({

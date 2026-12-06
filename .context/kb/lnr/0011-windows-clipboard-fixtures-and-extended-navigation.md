@@ -61,3 +61,25 @@ still verify exact target content and queue behavior.
 Windows Git's CRLF checkout also broke the Unix release-script fixtures under
 WSL while Git Bash accepted them. `*.sh text eol=lf` keeps one runnable script
 for both environments; the original three release tests remain unchanged.
+
+## Shared-desktop EDIT acknowledgements (2026-12-06)
+
+A sustained output fixture verified the exact child-owned clipboard generation,
+then received an empty EDIT after one WM_PASTE. Metadata captured at the failure
+identified a different process holding the clipboard, with the output owner and
+sequence unchanged. A controlled owned reader reproduced empty paste while
+locked and exact paste after release. The control EDIT must match the actual
+multiline receiver: a zero-width single-line EDIT can truncate text and is not a
+valid negative control.
+
+Keep exact output and destination assertions. Replay only into a proven empty
+owned EDIT, after validating the same owner, sequence and synthetic payload
+under the clipboard lock. Bound retries to eight attempts and one second; log
+every empty attempt and busy acquisition. Nonempty mismatch or a changed
+generation fails immediately. Never terminate an unrelated locker or inspect
+its clipboard contents. Preserve the first failure atomically so cleanup or a
+watchdog panic cannot replace the original cause.
+
+A clipboard-owner fixture must pump its own messages while waiting: an output
+write can synchronously notify its old owner. SMTO_BLOCK on the initiating sent
+message caused a fixture deadlock even though sent WM_NULL probes still replied.

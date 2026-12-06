@@ -21,12 +21,15 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 - Respect Num Lock navigation keys in portable panels while keeping numeric input available.
 
 ### Added
+- Use screen readers to browse the companion, cat gallery, history, tags and queue. Ctrl+F6 starts control navigation with Tab and Shift+Tab, with a visible focus outline.
 - Open cat selection and clipboard history from labeled buttons on the companion, and preview each cat's quiet petting response before choosing.
 - Recognize text in a selected Windows clipboard image locally, search its words, preview the result, or copy the extracted text.
 - Queue up to 16 clipboard items, reorder them, and paste them one at a time with Ctrl+Alt+J. Replay the previous item or combine text entries with newlines.
 - Exclude future clipboard captures by application and automatically remove unpinned clips after 1, 7 or 30 days. Windows and macOS also skip supported confidential clipboard markers.
 
 ### Fixed
+- Select and replace the complete search query with Ctrl/Cmd+A, including Korean and emoji text, without requiring control navigation mode.
+- Keep Windows image output responsive while large images are prepared, and cancel stale output when the clipboard or destination changes. Preserve queue progress when preparation or focus restoration fails.
 - Make gallery selection and preview modes easier to see, increase gallery label sizes, and give empty/search/paused clipboard states a useful next step.
 - Keep clipboard reading surfaces opaque over busy desktops and first-use guidance readable on dark backgrounds.
 - Accept normal Ctrl/Cmd+V in search and tag editors without pasting into queue or cat-selection views.

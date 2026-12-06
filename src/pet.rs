@@ -35,12 +35,14 @@ pub struct ClipPick {
     pub formats: Option<RichFormats>,
     pub plain_only: bool,
     pub image: Option<ClipImage>,
+    /// Immutable selected row and image generation, carried across preparation.
+    pub origin: Option<(u64, u64)>,
 }
 
 #[cfg(any(test, all(windows, not(feature = "portable"))))]
 impl ClipPick {
     pub(crate) fn recognized_text(text: &str) -> Self {
-        Self { text: text.to_owned(), paste: false, queued: false, plain_only: true, formats: None, image: None }
+        Self { text: text.to_owned(), paste: false, queued: false, plain_only: true, formats: None, image: None, origin: None }
     }
 }
 
@@ -249,6 +251,11 @@ impl Pet {
     /// Footer hint shown in the panel (backend-specific hotkey text).
     pub fn set_panel_hint(&mut self, hint: impl Into<String>) {
         self.panel_hint = hint.into();
+    }
+
+    /// Explicit UI feedback only; clipboard content is never a live announcement.
+    pub fn accessibility_status(&self) -> Option<&str> {
+        self.toast.as_ref().filter(|(_, until)| *until > self.now_t()).map(|(text, _)| text.as_str())
     }
 
     // ---- auto-update (crate::update, ADR-0009) -------------------------------
@@ -780,6 +787,88 @@ impl Pet {
         self.run_action_at(action, crate::clipboard::now_ts())
     }
 
+    /// Accessibility requests have already been checked against the visible
+    /// semantic tree. Reuse the ordinary actions so privacy/output contracts
+    /// cannot diverge between mouse, keyboard and assistive technology.
+    pub fn apply_accessibility_command(&mut self, command: crate::accessibility::Command) -> Option<ClipPick> {
+        use crate::accessibility::Command as A;
+        if command != A::ClearHistory { self.panel.clear_armed = false; }
+        match command {
+            A::Focus => {},
+            A::PetCat => self.pet(),
+            A::ScrollTo { queue, position } => {
+                let l = self.panel.active_layout();
+                if queue {
+                    let rows = ((l.footer_y - 46.0 - l.rows_y) / 22.0).max(1.0) as usize;
+                    let count = self.panel.queue.entries().len();
+                    let start = position.min(count.saturating_sub(rows));
+                    self.panel.queue_sel = start.saturating_add(rows.saturating_sub(1)).min(count.saturating_sub(1));
+                } else {
+                    let count = self.panel.visible(&self.clips).len();
+                    self.panel.scroll = position.min(count.saturating_sub(l.rows));
+                    self.panel.sel = self.panel.sel.clamp(self.panel.scroll, self.panel.scroll.saturating_add(l.rows.saturating_sub(1))).min(count.saturating_sub(1));
+                    self.panel.expanded = None;
+                }
+            },
+            A::OpenGallery => self.open_cat_picker(),
+            A::OpenHistory => self.open_panel(),
+            A::SelectCat(kind) => {
+                if let Some(picker) = self.cat_picker.as_mut() {
+                    let current = crate::cat::CatKind::ALL.iter().position(|k| *k == picker.selected).unwrap_or(0);
+                    let next = crate::cat::CatKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+                    picker.navigate(next as isize - current as isize);
+                }
+            },
+            A::Preview(mode) => { if let Some(picker) = self.cat_picker.as_mut() { picker.preview_mode(mode); } },
+            A::ApplyCat => { return self.panel_nav(NavKey::Enter); },
+            A::Close => { if self.cat_picker.is_some() { self.close_cat_picker(); } else { self.dismiss_panel(); } },
+            A::Navigation(key) => return self.panel_nav(key),
+            A::CycleSource => self.panel.cycle_source(&self.clips),
+            A::ToggleView => return self.run_action(PanelAction::ToggleView),
+            A::ToggleCapture => return self.run_action(PanelAction::ToggleCapture),
+            A::ToggleLanguage => return self.run_action(PanelAction::ToggleLang),
+            A::ClearHistory => {
+                let action = if self.panel.clear_armed { self.panel.clear_armed = false; PanelAction::Clear }
+                    else { self.panel.clear_armed = true; PanelAction::ArmClear };
+                return self.run_action(action);
+            },
+            A::SelectClip(id) => self.panel.focus_id(&self.clips, id),
+            A::SelectQueue(id) => {
+                if let Some(index) = self.panel.queue.entries().iter().position(|entry| entry.id == id) { self.panel.queue_sel = index; }
+            },
+            A::Copy(id) => return self.run_action(PanelAction::Copy(id)),
+            A::PasteText(id) => return self.run_action(PanelAction::PasteText(id)),
+            A::TogglePin(id) => return self.run_action(PanelAction::TogglePin(id)),
+            A::Delete(id) => return self.run_action(PanelAction::Delete(id)),
+            A::More(id) => { if self.clips.get(id).is_some() { self.panel.expanded = Some(id); self.panel.focus_id(&self.clips, id); } },
+            A::EditTags(id) | A::BeginTags(id) => {
+                if command == A::BeginTags(id) && self.panel.tag_edit.as_ref().is_some_and(|(editing,_)| *editing == id) { return None; }
+                if let Some(clip) = self.clips.get(id) {
+                    self.panel.tag_edit = Some((id, clip.tags.join(", ")));
+                    self.panel.tag_select_all = false;
+                    self.panel.expanded = None;
+                }
+            },
+            A::ToggleQueue(id) => {
+                self.panel.focus_id(&self.clips, id);
+                if self.panel.selected_id(&self.clips) == Some(id) { return self.panel_nav(NavKey::QueueAdd); }
+            },
+            A::BeginSearch => { self.panel.tag_edit = None; self.panel.expanded = None; },
+            A::SetSearch(value) => {
+                self.panel.tag_edit = None;
+                self.panel.query = value.chars().filter(|c| !c.is_control()).take(60).collect();
+                self.panel.scroll = 0; self.panel.sel = 0; self.panel.expanded = None;
+            },
+            A::SetTagsDraft { id, value } => {
+                if let Some((editing, draft)) = self.panel.tag_edit.as_mut() {
+                    if *editing == id { *draft = value.chars().filter(|c| !c.is_control()).take(256).collect(); self.panel.tag_select_all = false; }
+                }
+            },
+        }
+        self.last_visual = None;
+        None
+    }
+
     fn run_action_at(&mut self, action: PanelAction, now: u64) -> Option<ClipPick> {
         Self::expire_history_at(&mut self.clips, self.st.retention_days, now);
         match action {
@@ -805,6 +894,7 @@ impl Pet {
                         queued: false,
                         plain_only: false,
                         image: clip.image.clone(),
+                        origin: Some((clip.id, clip.image_generation)),
                     };
                     self.after_pick(Msg::ToastCopied);
                     return Some(pick);
@@ -829,6 +919,7 @@ impl Pet {
                         queued: false,
                         plain_only: true,
                         image: None,
+                        origin: Some((clip.id, clip.image_generation)),
                     };
                     self.panel.collapse_actions();
                     self.after_pick(Msg::ToastPastedPlain);
@@ -1009,6 +1100,7 @@ impl Pet {
                     queued: false,
                     plain_only: true,
                     image: None,
+                    origin: None,
                 });
             } else if cy >= lt.btn_y && cy <= lt.btn_y + crate::panel::BTN {
                 let on_button = |left: f32| cx >= left && cx <= left + crate::panel::BTN;
@@ -1095,6 +1187,7 @@ impl Pet {
                 queued: false,
                 plain_only: true,
                 image: None,
+                origin: None,
             });
         }
         let action = self.panel.nav(key, &self.clips)?;
@@ -1176,6 +1269,7 @@ impl Pet {
             queued: true,
             plain_only: false,
             image: entry.image.clone(),
+            origin: Some((entry.id, entry.image_generation)),
         }
     }
 
@@ -1218,6 +1312,7 @@ impl Pet {
                 formats: None,
                 image: None,
                 plain_only: true,
+                origin: None,
             })
         } else {
             clips.next().map(Self::queue_pick)
@@ -1265,6 +1360,8 @@ impl Pet {
             }
             Up => self.panel.queue_sel = index.saturating_sub(1),
             Down => self.panel.queue_sel = (index + 1).min(count.saturating_sub(1)),
+            PageUp => self.panel.queue_sel = index.saturating_sub(self.panel.active_layout().rows.max(1)),
+            PageDown => self.panel.queue_sel = index.saturating_add(self.panel.active_layout().rows.max(1)).min(count.saturating_sub(1)),
             Left | Right => {
                 if let Some(id) = id {
                     let delta = if key == Left { -1 } else { 1 };
@@ -1308,6 +1405,7 @@ impl Pet {
                         queued: true,
                         plain_only: true,
                         image: None,
+                        origin: None,
                     });
                 }
                 self.queue_message(i18n::QueueText::TextOnly);

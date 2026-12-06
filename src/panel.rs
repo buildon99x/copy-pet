@@ -173,7 +173,7 @@ pub enum PanelAction {
 }
 
 /// Keyboard navigation keys forwarded by the backends while the panel is open.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum NavKey {
     /// Legacy workbench navigation for offline tooling; no app shortcut binds it.
     Workbench,

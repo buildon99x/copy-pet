@@ -51,6 +51,7 @@ pub struct CatPicker {
     pub previous_size: (f32, f32),
 }
 impl CatPicker {
+    pub fn mode(&self) -> u8 { self.mode }
     pub fn new(selected: CatKind) -> Self {
         let thumbnails = CatKind::ALL
             .into_iter()

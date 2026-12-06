@@ -12,6 +12,8 @@ use crate::hotkey::Registration;
 use crate::panel::{self, fit_delta, NavKey, Rect};
 use crate::pet::{ClipPick, Pet};
 use crate::viewport::Density;
+use crate::accessibility::{Command as AccessibilityCommand, Model as AccessibilityModel, Surface as AccessibilitySurface};
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
 
 /// A clipboard observation handed from the watcher thread to the main loop:
 /// the plain text plus any rich formats the platform could read (macOS only;
@@ -60,6 +62,195 @@ const TICK: Duration = Duration::from_millis(33);
 /// Clipboard poll cadence (arboard has no change notifications).
 const CLIP_POLL: Duration = Duration::from_millis(400);
 
+struct AccessibilityActivation {
+    active: Arc<std::sync::atomic::AtomicBool>,
+    needs_full: Arc<std::sync::atomic::AtomicBool>,
+}
+impl ActivationHandler for AccessibilityActivation {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.active.store(true, Ordering::Release);
+        self.needs_full.store(true, Ordering::Release);
+        // The normal 33ms UI tick publishes a current complete tree. Never
+        // supply a stale creation-time tree from an accessibility callback.
+        None
+    }
+}
+struct AccessibilityActions(std::sync::mpsc::SyncSender<ActionRequest>);
+impl ActionHandler for AccessibilityActions {
+    fn do_action(&mut self, request: ActionRequest) {
+        if let Some(request) = crate::accessibility::bound_action_request(request) {
+            let _ = self.0.try_send(request);
+        }
+    }
+}
+struct AccessibilityDeactivation(Arc<std::sync::atomic::AtomicBool>);
+impl DeactivationHandler for AccessibilityDeactivation {
+    fn deactivate_accessibility(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+/// Own-window adapter only: assistive callbacks return requests to the UI
+/// thread, where the shared model validates them against the visible surface.
+struct AccessibilityBridge {
+    adapter: accesskit_winit::Adapter,
+    model: AccessibilityModel,
+    surface: AccessibilitySurface,
+    active: Arc<std::sync::atomic::AtomicBool>,
+    needs_full: Arc<std::sync::atomic::AtomicBool>,
+    requests: Receiver<ActionRequest>,
+}
+impl AccessibilityBridge {
+    fn new(event_loop: &ActiveEventLoop, window: &Window, surface: AccessibilitySurface) -> Self {
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let needs_full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, requests) = std::sync::mpsc::sync_channel(32);
+        let adapter = accesskit_winit::Adapter::with_direct_handlers(
+            event_loop,
+            window,
+            AccessibilityActivation {
+                active: active.clone(),
+                needs_full: needs_full.clone(),
+            },
+            AccessibilityActions(tx),
+            AccessibilityDeactivation(active.clone()),
+        );
+        Self {
+            adapter,
+            model: AccessibilityModel::new(),
+            surface,
+            active,
+            needs_full,
+            requests,
+        }
+    }
+    fn update(&mut self, pet: &Pet) {
+        self.model.sync_focus(pet,self.surface);
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if self.needs_full.swap(false, Ordering::AcqRel) {
+            self.model.invalidate();
+        }
+        if let Some(update) = self.model.update_if_changed(pet, self.surface) {
+            self.adapter.update_if_active(|| update);
+        }
+    }
+    fn command(&mut self, pet: &Pet) -> Option<Option<AccessibilityCommand>> {
+        // Distinguish an invalid request from an empty queue so the caller can
+        // drain exactly one bounded batch, including rejected stale requests.
+        let request = self.requests.try_recv().ok()?;
+        Some(self.model.action(pet, self.surface, &request))
+    }
+    fn key(
+        &mut self,
+        pet: &Pet,
+        event: &winit::event::KeyEvent,
+        mods: ModifiersState,
+    ) -> (bool, Option<AccessibilityCommand>) {
+        self.model.sync_focus(pet,self.surface);
+        let PhysicalKey::Code(key) = event.physical_key else {
+            return (false, None);
+        };
+        let ctrl = mods.control_key() || mods.super_key();
+        if key == KeyCode::F6 && ctrl && !mods.alt_key() && !mods.shift_key() && !event.repeat {
+            return (true, self.model.move_focus(pet, self.surface, false));
+        }
+        if key==KeyCode::KeyA&&ctrl {
+            // Ordinary tag editing already owns select-all highlighting and
+            // replacement in Panel; keep that established input path.
+            if !self.model.has_focus()&&pet.panel.tag_edit.is_some(){return(false,None);}
+            return(self.model.select_all(pet,self.surface),None);
+        }
+        let editor_key = match key {
+            KeyCode::Delete => Some(NavKey::Delete),
+            KeyCode::Backspace => Some(NavKey::Backspace),
+            KeyCode::ArrowLeft => Some(NavKey::Left),
+            KeyCode::ArrowRight => Some(NavKey::Right),
+            KeyCode::ArrowUp => Some(NavKey::Up),
+            KeyCode::ArrowDown => Some(NavKey::Down),
+            KeyCode::PageUp => Some(NavKey::PageUp),
+            KeyCode::PageDown => Some(NavKey::PageDown),
+            KeyCode::Home => Some(NavKey::Home),
+            KeyCode::End => Some(NavKey::End),
+            KeyCode::KeyA if ctrl => Some(NavKey::SelectAll),
+            _ => None,
+        };
+        if let Some(key) = editor_key {
+            let result=self.model.scroll_key(pet,self.surface,key);if result.0{return result;}
+            let result = self
+                .model
+                .editor_key(pet, self.surface, key, mods.shift_key());
+            if result.0 {
+                return result;
+            }
+        }
+        if !self.model.has_focus() {return(false,None);}
+        if event.repeat && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
+            return (true, None);
+        }
+        let command = match key {
+            KeyCode::Tab => self.model.move_focus(pet, self.surface, mods.shift_key()),
+            KeyCode::Escape => {
+                self.model.clear_focus();
+                return (true, None);
+            }
+            KeyCode::KeyA if ctrl => return (self.model.select_all(pet, self.surface), None),
+            KeyCode::Backspace => self.model.backspace(pet, self.surface),
+            KeyCode::Enter | KeyCode::NumpadEnter => self.model.activate(pet, self.surface),
+            KeyCode::Space => self.model.activate(pet, self.surface),
+            _ => return (false, None),
+        };
+        (command.is_some() || key == KeyCode::Tab, command)
+    }
+    fn text(&mut self, pet: &Pet, text: &str) -> (bool, Option<AccessibilityCommand>) {
+        self.model.sync_focus(pet,self.surface);
+        let command=self.model.text_input(pet,self.surface,text);
+        (self.model.has_focus()||command.is_some(),command)
+    }
+    fn draw_focus(&mut self, pet: &Pet, pm: &mut tiny_skia::Pixmap, density: Density) {
+        self.model.draw_editor_selection(pet,self.surface,pm,density.scale());
+        let Some(r) = self.model.focused_bounds(pet, self.surface) else {
+            return;
+        };
+        let Some(rect) = tiny_skia::Rect::from_xywh(
+            r.x0 as f32 + 1.0,
+            r.y0 as f32 + 1.0,
+            (r.width() as f32 - 2.0).max(1.0),
+            (r.height() as f32 - 2.0).max(1.0),
+        ) else {
+            return;
+        };
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(24, 94, 168, 255);
+        pm.stroke_path(
+            &tiny_skia::PathBuilder::from_rect(rect),
+            &paint,
+            &tiny_skia::Stroke {
+                width: 2.0,
+                ..Default::default()
+            },
+            tiny_skia::Transform::from_scale(density.scale(), density.scale()),
+            None,
+        );
+        let logical_w = pm.width() as f32 / density.scale();
+        let logical_h = pm.height() as f32 / density.scale();
+        let hint = crate::sysfont::truncate_to_width(
+            crate::i18n::accessibility(pet.lang(), crate::i18n::AccessibilityText::KeyboardMode),
+            1.15,
+            logical_w - 12.0,
+        );
+        crate::sysfont::draw(
+            pm,
+            &hint,
+            6.0,
+            (logical_h - 11.0).max(0.0),
+            1.15,
+            (24, 74, 124, 255),
+            tiny_skia::Transform::from_scale(density.scale(), density.scale()),
+        );
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 /// Identity of a successful local write: native generation or verified X11 owner.
@@ -70,6 +261,7 @@ type Suppress = Arc<Mutex<Option<super::win_privacy::ClipboardIdentity>>>;
 
 struct PortableApp {
     pet: Pet,
+    accessibility: Option<AccessibilityBridge>,
     window: Option<Rc<Window>>,
     // Presentation: softbuffer (opaque card) everywhere except macOS, which
     // uses a transparent CALayer presenter instead (ADR-0003 / LNR-0001).
@@ -129,6 +321,7 @@ struct PortableApp {
 struct Flyout {
     focus_seen: bool,
     focus_pending: bool,
+    accessibility: AccessibilityBridge,
     window: Rc<Window>,
     presenter: Option<super::mac_present::Presenter>,
     pm: tiny_skia::Pixmap,
@@ -184,6 +377,142 @@ fn card_rect(origin_x: f32, origin_y: f32, l: &panel::Layout, density: Density) 
 }
 
 impl PortableApp {
+    fn run_accessibility(&mut self, command: AccessibilityCommand, flyout: bool) {
+        let pick = self.pet.apply_accessibility_command(command);
+        #[cfg(target_os = "macos")]
+        if flyout {
+            self.after_flyout_action(pick);
+        } else if let Some(pick) = pick {
+            self.set_clipboard(pick);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = flyout;
+            if let Some(pick) = pick {
+                self.set_clipboard(pick);
+            }
+        }
+        self.apply_size();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(f) = &self.flyout {
+            f.window.request_redraw();
+        }
+    }
+    fn accessibility_editor_focused(&mut self, flyout: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        let bridge = if flyout {
+            self.flyout.as_mut().map(|f| &mut f.accessibility)
+        } else {
+            self.accessibility.as_mut()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let bridge = {
+            let _ = flyout;
+            self.accessibility.as_mut()
+        };
+        bridge.is_some_and(|bridge| bridge.model.editor_focused(&self.pet, bridge.surface))
+    }
+    fn accessibility_key(&mut self, event: &winit::event::KeyEvent, flyout: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        let bridge = if flyout {
+            self.flyout.as_mut().map(|f| &mut f.accessibility)
+        } else {
+            self.accessibility.as_mut()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let bridge = self.accessibility.as_mut();
+        let Some(bridge) = bridge else {
+            return false;
+        };
+        let (handled, command) = bridge.key(&self.pet, event, self.mods);
+        if let Some(command) = command {
+            self.run_accessibility(command, flyout);
+        } else if handled {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        handled
+    }
+    fn accessibility_text(&mut self, text: &str, flyout: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        let bridge = if flyout {
+            self.flyout.as_mut().map(|f| &mut f.accessibility)
+        } else {
+            self.accessibility.as_mut()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let bridge = self.accessibility.as_mut();
+        let Some(bridge) = bridge else {
+            return false;
+        };
+        let (handled, command) = bridge.text(&self.pet, text);
+        if let Some(command) = command {
+            self.run_accessibility(command, flyout);
+        }
+        handled
+    }
+    fn update_accessibility(&mut self) {
+        // Drain bounded queues on the UI thread, keeping clipboard output on
+        // the same reviewed path as mouse and keyboard history selections.
+        for _ in 0..32 {
+            let command = self
+                .accessibility
+                .as_mut()
+                .and_then(|a| a.command(&self.pet));
+            let Some(command) = command else {
+                break;
+            };
+            let Some(command) = command else {continue;};
+            if matches!(
+                command,
+                AccessibilityCommand::Focus
+                    | AccessibilityCommand::SelectClip(_)
+                    | AccessibilityCommand::SelectQueue(_)
+                    | AccessibilityCommand::BeginSearch
+                    | AccessibilityCommand::BeginTags(_)
+            ) {
+                if let Some(window) = &self.window {
+                    window.focus_window();
+                }
+            }
+            self.run_accessibility(command, false);
+        }
+        #[cfg(target_os = "macos")]
+        for _ in 0..32 {
+            let command = self
+                .flyout
+                .as_mut()
+                .and_then(|f| f.accessibility.command(&self.pet));
+            let Some(command) = command else {
+                break;
+            };
+            let Some(command) = command else {continue;};
+            if matches!(
+                command,
+                AccessibilityCommand::Focus
+                    | AccessibilityCommand::SelectClip(_)
+                    | AccessibilityCommand::SelectQueue(_)
+                    | AccessibilityCommand::BeginSearch
+                    | AccessibilityCommand::BeginTags(_)
+            ) {
+                if let Some(f) = &self.flyout {
+                    f.window.focus_window();
+                }
+            }
+            self.run_accessibility(command, true);
+        }
+        if let Some(a) = self.accessibility.as_mut() {
+            a.update(&self.pet);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(f) = self.flyout.as_mut() {
+            f.accessibility.update(&self.pet);
+        }
+    }
     fn new(
         pet: Pet,
         clip_rx: Receiver<ClipCapture>,
@@ -195,6 +524,7 @@ impl PortableApp {
         PortableApp {
             pet,
             window: None,
+            accessibility: None,
             #[cfg(not(target_os = "macos"))]
             _context: None,
             #[cfg(not(target_os = "macos"))]
@@ -324,6 +654,7 @@ impl PortableApp {
     #[cfg(target_os = "macos")]
     fn paint(&mut self) {
         self.pet.render_at_density(&mut self.pm, self.density.scale());
+        if let Some(a)=self.accessibility.as_mut(){a.draw_focus(&self.pet,&mut self.pm,self.density);}
         let scale = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0);
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.present(&self.pm, scale);
@@ -333,6 +664,7 @@ impl PortableApp {
     #[cfg(not(target_os = "macos"))]
     fn paint(&mut self) {
         self.pet.render_card(&mut self.pm);
+        if let Some(a)=self.accessibility.as_mut(){a.draw_focus(&self.pet,&mut self.pm,self.density);}
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -703,6 +1035,7 @@ impl PortableApp {
 
     /// Keyboard input while the panel is open: search + navigation.
     fn panel_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.accessibility_key(event,false){return;}
         // Ctrl on Linux/Windows-portable, Cmd on macOS — accept either
         let ctrl = self.mods.control_key() || self.mods.super_key();
         if self.paste_workbench_editor(event, ctrl) {
@@ -719,15 +1052,17 @@ impl PortableApp {
 
     /// Clipboard reads are explicit and scoped to the visible text editor.
     fn paste_workbench_editor(&mut self, event: &winit::event::KeyEvent, ctrl: bool) -> bool {
+        let flyout=self.pet.flyout_open();
+        let accessible=self.accessibility_editor_focused(flyout);
         if !ctrl
             || event.physical_key != PhysicalKey::Code(KeyCode::KeyV)
-            || !self.pet.panel_editor_accepts_paste()
+            || (!self.pet.panel_editor_accepts_paste()&&!accessible)
         {
             return false;
         }
         if let Ok(mut clipboard) = arboard::Clipboard::new() {
             if let Ok(text) = clipboard.get_text() {
-                self.pet.panel_editor_paste(&text);
+                if !self.accessibility_text(&text,flyout){self.pet.panel_editor_paste(&text);}
             }
         }
         true
@@ -740,6 +1075,8 @@ impl PortableApp {
             return;
         }
         if let Some(txt) = &event.text {
+            let flyout=self.pet.flyout_open();
+            if self.accessibility_text(txt,flyout){return;}
             for c in txt.chars() {
                 self.pet.panel_char(c);
             }
@@ -782,9 +1119,11 @@ impl PortableApp {
                 return;
             };
             let win = Rc::new(win);
+            let accessibility=AccessibilityBridge::new(event_loop,&win,AccessibilitySurface::Flyout);
             win.set_ime_allowed(true);
             let presenter = super::mac_present::Presenter::new(&win);
             self.flyout = Some(Flyout {
+                accessibility,
                 focus_seen: false,
                 focus_pending: true,
                 window: win,
@@ -859,6 +1198,7 @@ impl PortableApp {
             return;
         };
         self.pet.render_flyout_at_density(&mut f.pm, f.density.scale());
+        f.accessibility.draw_focus(&self.pet,&mut f.pm,f.density);
         let scale = f.window.scale_factor();
         if let Some(p) = f.presenter.as_mut() {
             p.present(&f.pm, scale);
@@ -978,6 +1318,7 @@ impl PortableApp {
                         .as_ref()
                         .map(|f| f.density.logical((f.cursor.x, f.cursor.y)))
                         .unwrap_or((0.0, 0.0));
+                    if let Some(f)=self.flyout.as_mut(){f.accessibility.model.pointer_focus(&self.pet,AccessibilitySurface::Flyout,cx as f64,cy as f64);}
                     if self.pet.panel_drag_start(cx, cy) {
                         let kind = self.pet.panel_drag_kind();
                         let sc = self.flyout_screen_cursor();
@@ -1018,6 +1359,7 @@ impl PortableApp {
                 }
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
+                if self.accessibility_text(&s,true){return;}
                 for c in s.chars() {
                     self.pet.panel_char(c);
                 }
@@ -1035,6 +1377,7 @@ impl PortableApp {
     /// Like [`panel_key`](Self::panel_key), but reconciles the flyout window
     /// (hide on dismiss, paste on pick) after each navigation key.
     fn flyout_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.accessibility_key(event,true){return;}
         let ctrl = self.mods.control_key() || self.mods.super_key();
         if self.paste_workbench_editor(event, ctrl) {
             return;
@@ -1064,6 +1407,7 @@ impl PortableApp {
 
 impl ApplicationHandler<HotkeyEvent> for PortableApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HotkeyEvent) {
+        self.update_accessibility();
         if matches!(event, HotkeyEvent::QueueNext) {
             #[cfg(target_os = "macos")]
             {
@@ -1110,6 +1454,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         let transparent = cfg!(target_os = "macos");
         let attrs = Window::default_attributes()
             .with_title("ClipCat")
+            .with_visible(false)
             .with_inner_size(PhysicalSize::new(w as u32, h as u32))
             .with_position(pos)
             .with_decorations(false)
@@ -1128,6 +1473,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         };
         // Korean search input needs the IME (composition arrives as Ime::Commit)
         window.set_ime_allowed(true);
+        self.accessibility=Some(AccessibilityBridge::new(event_loop,&window,AccessibilitySurface::Companion));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -1156,6 +1502,17 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let (Some(a),Some(window))=(self.accessibility.as_mut(),self.window.as_ref()) {
+            if window.id()==id {a.adapter.process_event(window,&event);}
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(f)=self.flyout.as_mut(){if f.window.id()==id {f.accessibility.adapter.process_event(&f.window,&event);}}
+        // An assistive selection request may precede a keyboard/IME/pointer
+        // event in this event-loop batch. Apply it before interpreting input,
+        // rather than leaving it pending until about_to_wait.
+        if matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) | WindowEvent::MouseInput { .. }) {
+            self.update_accessibility();
+        }
         // the caret-anchored flyout (macOS) is a second window: route its
         // events to the flyout handler, leaving the cat window's path below.
         #[cfg(target_os = "macos")]
@@ -1243,6 +1600,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                     ElementState::Pressed => {
                         self.pet.cancel_cat_press();
                         let (cx, cy) = self.client_xy();
+                        if let Some(a)=self.accessibility.as_mut(){a.model.pointer_focus(&self.pet,AccessibilitySurface::Companion,cx as f64,cy as f64);}
                         if let Some(action) = self.pet.companion_action_at(cx, cy) {
                             self.pet.apply_menu_action(action);
                             self.reset_click_state();
@@ -1315,6 +1673,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
                 if self.pet.embedded_panel_open() {
+                    if self.accessibility_text(&s,false){return;}
                     for c in s.chars() {
                         self.pet.panel_char(c);
                     }
@@ -1325,9 +1684,11 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                 if event.state == ElementState::Pressed {
                     if self.pet.embedded_panel_open() {
                         self.panel_key(&event);
-                    } else if let PhysicalKey::Code(code) = event.physical_key {
-                        if let Some(code) = local_command(code, self.mods, event.repeat) {
-                            self.shortcut(code, event_loop);
+                    } else if !self.accessibility_key(&event, false) {
+                        if let PhysicalKey::Code(code) = event.physical_key {
+                            if let Some(code) = local_command(code, self.mods, event.repeat) {
+                                self.shortcut(code, event_loop);
+                            }
                         }
                     }
                 }
@@ -1339,6 +1700,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.update_accessibility();
         #[cfg(target_os = "macos")]
         if !self.pet.flyout_open() && !self.pet.embedded_panel_open() {
             // Only an app identity is queried: no window titles, input or

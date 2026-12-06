@@ -121,10 +121,21 @@ jobs:
         shell: bash
         env:
           CLIPCAT_TEST_DESKTOP: '1'
+          CLIPCAT_ACCESSIBILITY_EVIDENCE: ${{ runner.temp }}/clipcat-windows-accessibility/native
+          CLIPCAT_PERF_EVIDENCE: ${{ runner.temp }}/clipcat-windows-performance
           CLIPCAT_OCR_EVIDENCE: ${{ runner.temp }}/clipcat-windows-ocr
         run: |
           set -o pipefail
           cargo test --locked --release --no-fail-fast 2>&1 | tee native-test.log
+
+      - name: Verify synthetic Windows clipboard receiver contention
+        if: runner.os == 'Windows'
+        env:
+          CLIPCAT_SOAK_CONTROLLED_DESKTOP: '1'
+          CLIPCAT_SOAK_CONTROLLED_EVIDENCE: ${{ runner.temp }}/clipcat-windows-performance/controlled-editor-contention.jsonl
+        run: |
+          New-Item -ItemType Directory -Force -Path (Split-Path $env:CLIPCAT_SOAK_CONTROLLED_EVIDENCE) | Out-Null
+          cargo test --locked --release --example windows_soak -- --include-ignored
 
       - name: Upload native test diagnostics before language provisioning
         if: "!cancelled() && runner.os == 'Windows'"
@@ -215,7 +226,19 @@ jobs:
         if: "!cancelled() && runner.os == 'Windows'"
         env:
           CARGO_TARGET_DIR: target/portable
+          CLIPCAT_TEST_DESKTOP: '1'
+          CLIPCAT_ACCESSIBILITY_EVIDENCE: ${{ runner.temp }}/clipcat-windows-accessibility/portable
         run: cargo test --locked --release --features portable
+
+      - name: Upload Windows accessibility and image output evidence
+        if: "!cancelled() && runner.os == 'Windows'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-accessibility-performance
+          path: |
+            ${{ runner.temp }}/clipcat-windows-accessibility
+            ${{ runner.temp }}/clipcat-windows-performance
+          if-no-files-found: error
 
       - name: Verify native update executable through its OCR worker
         if: "!cancelled() && runner.os == 'Windows'"

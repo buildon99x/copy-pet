@@ -46,5 +46,8 @@ live through delivery.
 Windows delayed rendering can still block GetClipboardData while discovering or
 copying another app's formats. This decision does not add an external-owner
 timeout. Forced process termination and the updater's existing restart path do
-not share the ordinary-Quit drain guarantee. Image output remains synchronous;
-the compatible base64 decoder optimization reduces its measured CPU cost.
+not share the ordinary-Quit drain guarantee. As of 2026-12-06 image output also
+uses a bounded worker: one active conversion and one replaceable pending intent.
+The UI revalidates clipboard generation, privacy epoch, retention, queue ticket
+and the immutable paste destination before committing prepared PNG/DIB bytes.
+Busy clipboard locks retry on a later tick, with a five-second request deadline.

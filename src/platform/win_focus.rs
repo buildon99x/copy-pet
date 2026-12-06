@@ -1,4 +1,5 @@
 //! Track the identity of a focused Win32 control without reading its contents.
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +8,85 @@ pub struct PasteTarget {
     control: HWND,
     thread: u32,
     process: u32,
+}
+
+/// Image preparation keeps pumping the native loop while activation settles.
+/// The initial foreground grant must be requested before hiding our panel.
+#[cfg(not(feature = "portable"))]
+pub struct PendingRestore {
+    target: PasteTarget,
+    original: HWND,
+    deadline: std::time::Instant,
+    focused: bool,
+}
+
+#[cfg(not(feature = "portable"))]
+pub enum RestoreProgress {
+    Pending,
+    Ready,
+    Cancelled,
+}
+
+#[cfg(not(feature = "portable"))]
+impl PendingRestore {
+    pub fn begin(target: PasteTarget) -> Option<Self> {
+        if !target.valid() {
+            return None;
+        }
+        // SAFETY: this only requests activation of the captured, validated HWND.
+        // No wait or target content query runs on the message thread.
+        unsafe {
+            let original = GetForegroundWindow();
+            if original == target.top && PasteTarget::external() != Some(target) {
+                return None;
+            }
+            if original != target.top {
+                SetForegroundWindow(target.top);
+            }
+            Some(Self {
+                target,
+                original,
+                deadline: std::time::Instant::now() + std::time::Duration::from_millis(450),
+                focused: original == target.top,
+            })
+        }
+    }
+
+    pub fn poll(&mut self) -> RestoreProgress {
+        if !self.target.valid() || std::time::Instant::now() >= self.deadline {
+            return RestoreProgress::Cancelled;
+        }
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if !foreground.is_null() && foreground != self.original && foreground != self.target.top
+            {
+                let mut process = 0;
+                GetWindowThreadProcessId(foreground, &mut process);
+                // Hiding the flyout can transiently expose the cat window.
+                // A different external application always revokes the handoff.
+                if process != std::process::id() {
+                    return RestoreProgress::Cancelled;
+                }
+            }
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(self.target.thread, &mut info) == 0 {
+                return RestoreProgress::Cancelled;
+            }
+            let active = foreground == self.target.top && info.hwndActive == self.target.top;
+            let exact = active && info.hwndFocus == self.target.control;
+            // Once the requested control appeared, a subsequent change belongs
+            // to the user. Never redirect it back during asynchronous output.
+            if (active || self.focused) && !exact {
+                return RestoreProgress::Cancelled;
+            }
+            if exact && (self.focused || self.original == self.target.top) {
+                return RestoreProgress::Ready;
+            }
+            self.focused = exact;
+            RestoreProgress::Pending
+        }
+    }
 }
 
 impl PasteTarget {
@@ -65,6 +145,8 @@ impl PasteTarget {
             let mut process = 0;
             !self.control.is_null()
                 && IsWindow(self.control) != 0
+                && IsWindowEnabled(self.top) != 0
+                && IsWindowEnabled(self.control) != 0
                 && GetWindowThreadProcessId(self.top, &mut process) == self.thread
                 && process == self.process
                 && GetAncestor(self.control, GA_ROOT) == self.top
