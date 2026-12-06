@@ -20,6 +20,11 @@ fn x11_function_commands_follow_synthetic_text_input() {
         typed: Arc<std::sync::atomic::AtomicBool>,
         query_ack: Arc<std::sync::atomic::AtomicBool>,
         done: Arc<std::sync::atomic::AtomicBool>,
+        controlled_focus: bool,
+        synthetic_seen: Arc<std::sync::atomic::AtomicBool>,
+        keys_released: Arc<std::sync::atomic::AtomicBool>,
+        release_ack: Arc<std::sync::atomic::AtomicBool>,
+        focus_sync_query: Option<String>,
         deadline: Instant,
         evidence: std::path::PathBuf,
     }
@@ -37,6 +42,8 @@ fn x11_function_commands_follow_synthetic_text_input() {
                     "queue_open": self.app.pet.panel.queue_open,
                     "query_acknowledged": self.query_ack.load(Ordering::Acquire),
                     "driver_done": self.done.load(Ordering::Acquire),
+                    "controlled_focus_sync": self.controlled_focus,
+                    "focus_sync_query": self.focus_sync_query,
                     "events": self.observed,
                 }))
                 .unwrap(),
@@ -61,6 +68,10 @@ fn x11_function_commands_follow_synthetic_text_input() {
             let done = self.done.clone();
             let typed = self.typed.clone();
             let query_ack = self.query_ack.clone();
+            let controlled_focus = self.controlled_focus;
+            let synthetic_seen = self.synthetic_seen.clone();
+            let keys_released = self.keys_released.clone();
+            let release_ack = self.release_ack.clone();
             std::thread::spawn(move || {
                 let run = |args: &[&str]| {
                     assert!(std::process::Command::new("xdotool")
@@ -75,6 +86,18 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 let id = id.to_string();
                 run(&["mousemove", "--window", &id, "110", "150", "click", "2"]);
                 std::thread::sleep(Duration::from_millis(500));
+                if controlled_focus {
+                    held_character_focus(id.parse().unwrap(), &synthetic_seen);
+                    keys_released.store(true, Ordering::Release);
+                    let until = Instant::now() + Duration::from_secs(8);
+                    while !release_ack.load(Ordering::Acquire) {
+                        assert!(
+                            Instant::now() < until,
+                            "focus-state query acknowledgement missing"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 run(&[
                     "windowfocus",
                     "--sync",
@@ -94,6 +117,10 @@ fn x11_function_commands_follow_synthetic_text_input() {
                         "production surface never acknowledged the exact query"
                     );
                     std::thread::sleep(Duration::from_millis(10));
+                }
+                if controlled_focus {
+                    done.store(true, Ordering::Release);
+                    return;
                 }
                 for key in ["F3", "Down", "F3", "F2"] {
                     if key.starts_with('F') {
@@ -146,7 +173,13 @@ fn x11_function_commands_follow_synthetic_text_input() {
                     self.observed.push(entry);
                 }
             }
+            let focus_key = matches!(&event, WindowEvent::KeyboardInput {
+                event, is_synthetic: true, ..
+            } if event.state == ElementState::Pressed && event.physical_key == PhysicalKey::Code(KeyCode::KeyL));
             self.app.window_event(el, id, event);
+            if self.controlled_focus && focus_key {
+                self.synthetic_seen.store(true, Ordering::Release);
+            }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
             self.app.about_to_wait(el);
@@ -155,6 +188,14 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 "production X11 input deadline: {:?}",
                 self.observed
             );
+            if self.controlled_focus
+                && self.keys_released.load(Ordering::Acquire)
+                && !self.release_ack.load(Ordering::Acquire)
+            {
+                self.focus_sync_query = Some(self.app.pet.panel.query.clone());
+                self.save();
+                self.release_ack.store(true, Ordering::Release);
+            }
             if self.typed.load(Ordering::Acquire) && !self.query_ack.load(Ordering::Acquire) {
                 self.save();
                 assert_eq!(
@@ -167,6 +208,13 @@ fn x11_function_commands_follow_synthetic_text_input() {
                     3,
                     "all synthetic rows must match before F3"
                 );
+                if self.controlled_focus {
+                    assert_eq!(
+                        self.focus_sync_query.as_deref(),
+                        Some(""),
+                        "focus-state key synchronization must not insert search text"
+                    );
+                }
                 self.query_ack.store(true, Ordering::Release);
             }
             if self.done.load(Ordering::Acquire) {
@@ -178,11 +226,15 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 );
                 assert_eq!(
                     self.app.pet.panel.queue.entries().len(),
-                    2,
+                    if self.controlled_focus { 0 } else { 2 },
                     "{:?}",
                     self.observed
                 );
-                assert!(self.app.pet.panel.queue_open, "{:?}", self.observed);
+                assert_eq!(
+                    self.app.pet.panel.queue_open, !self.controlled_focus,
+                    "{:?}",
+                    self.observed
+                );
                 el.exit();
             } else {
                 el.set_control_flow(ControlFlow::WaitUntil(
@@ -220,14 +272,134 @@ fn x11_function_commands_follow_synthetic_text_input() {
     )
     .join("clipcat-linux-validation")
     .join(format!("production-input-{}-{nonce}", std::process::id()));
+    let controlled_focus = std::env::var("CLIPCAT_X11_FOCUS_SYNC_CASE").as_deref() == Ok("1");
     let mut fixture = Fixture {
         app,
         observed: Vec::new(),
         typed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         query_ack: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        deadline: Instant::now() + Duration::from_secs(15),
+        controlled_focus,
+        synthetic_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        keys_released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        release_ack: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        focus_sync_query: None,
+        deadline: Instant::now() + Duration::from_secs(if controlled_focus { 25 } else { 15 }),
         evidence,
     };
     el.run_app(&mut fixture).unwrap();
+}
+
+/// Hold known output keys on PointerRoot, then focus the fixture until winit
+/// reports its synthetic pressed-key synchronization. Drop balances both keys
+/// on every exit, including a failed acknowledgement, before ordinary typing.
+fn held_character_focus(window: std::ffi::c_ulong, seen: &std::sync::atomic::AtomicBool) {
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(name: *const c_char) -> *mut c_void;
+        fn XCloseDisplay(display: *mut c_void) -> c_int;
+        fn XSetInputFocus(
+            display: *mut c_void,
+            focus: c_ulong,
+            revert: c_int,
+            time: c_ulong,
+        ) -> c_int;
+        fn XKeysymToKeycode(display: *mut c_void, symbol: c_ulong) -> u8;
+        fn XSync(display: *mut c_void, discard: c_int) -> c_int;
+    }
+    #[link(name = "Xtst")]
+    extern "C" {
+        fn XTestFakeKeyEvent(
+            display: *mut c_void,
+            code: c_uint,
+            pressed: c_int,
+            delay: c_ulong,
+        ) -> c_int;
+    }
+    struct Held {
+        display: *mut c_void,
+        shift: u8,
+        letter: u8,
+        shift_down: bool,
+        letter_down: bool,
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            // SAFETY: this guard exclusively owns its X11 connection. Release
+            // only the fixed synthetic keys successfully pressed by this test.
+            unsafe {
+                if self.letter_down {
+                    XTestFakeKeyEvent(self.display, self.letter.into(), 0, 0);
+                }
+                if self.shift_down {
+                    XTestFakeKeyEvent(self.display, self.shift.into(), 0, 0);
+                }
+                XSync(self.display, 0);
+                XCloseDisplay(self.display);
+            }
+        }
+    }
+    // SAFETY: the caller is the opt-in private-Xvfb fixture. No keyboard state
+    // is observed globally; this emits known test keys and own-window focus.
+    unsafe {
+        let display = XOpenDisplay(std::ptr::null());
+        assert!(!display.is_null(), "private Xvfb display");
+        let mut held = Held {
+            display,
+            shift: XKeysymToKeycode(display, 0xffe1),
+            letter: XKeysymToKeycode(display, b'l'.into()),
+            shift_down: false,
+            letter_down: false,
+        };
+        assert!(
+            held.shift != 0 && held.letter != 0,
+            "fixed synthetic key mappings"
+        );
+        XSetInputFocus(display, 1, 0, 0); // X11 PointerRoot: the app has no input focus.
+        XSync(display, 0);
+        assert_ne!(XTestFakeKeyEvent(display, held.shift.into(), 1, 0), 0);
+        held.shift_down = true;
+        assert_ne!(XTestFakeKeyEvent(display, held.letter.into(), 1, 0), 0);
+        held.letter_down = true;
+        XSetInputFocus(display, window, 0, 0);
+        XSync(display, 0);
+        let until = Instant::now() + Duration::from_secs(8);
+        while !seen.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < until,
+                "winit never reported the held-key focus synchronization"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an ephemeral CI Xvfb desktop"]
+fn x11_focus_state_sync_never_adds_search_text() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert!(std::env::var("DISPLAY").is_ok_and(|display| display != ":0" && display != ":0.0"));
+    struct ReleaseOnChildExit;
+    impl Drop for ReleaseOnChildExit {
+        fn drop(&mut self) {
+            // Also balance fixed test keys if the child process unwinds its UI
+            // thread before the output-driver thread's own RAII guard can run.
+            let _ = std::process::Command::new("xdotool")
+                .args(["keyup", "l", "Shift_L"])
+                .status();
+        }
+    }
+    let _release = ReleaseOnChildExit;
+    // winit permits one event loop per process. Run the actual application
+    // fixture in a fresh child, on this same private CI X server, with a
+    // separate deterministic focus prelude. The ordinary workflow is unchanged.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact",
+            "platform::portable::x11_input_tests::x11_function_commands_follow_synthetic_text_input", "--nocapture"])
+        .env("CLIPCAT_X11_FOCUS_SYNC_CASE", "1").status().unwrap();
+    assert!(
+        status.success(),
+        "production focus synchronization inserted text; inspect production-input evidence"
+    );
 }
