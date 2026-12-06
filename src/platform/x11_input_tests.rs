@@ -25,6 +25,7 @@ fn x11_function_commands_follow_synthetic_text_input() {
         keys_released: Arc<std::sync::atomic::AtomicBool>,
         release_ack: Arc<std::sync::atomic::AtomicBool>,
         focus_sync_query: Option<String>,
+        focus_prelude_ordinary_l_presses: Option<usize>,
         deadline: Instant,
         evidence: std::path::PathBuf,
     }
@@ -44,6 +45,8 @@ fn x11_function_commands_follow_synthetic_text_input() {
                     "driver_done": self.done.load(Ordering::Acquire),
                     "controlled_focus_sync": self.controlled_focus,
                     "focus_sync_query": self.focus_sync_query,
+                    "focus_prelude_ordinary_l_presses": self.focus_prelude_ordinary_l_presses,
+                    "synthetic_focus_key_seen": self.synthetic_seen.load(Ordering::Acquire),
                     "events": self.observed,
                 }))
                 .unwrap(),
@@ -193,7 +196,26 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 && !self.release_ack.load(Ordering::Acquire)
             {
                 self.focus_sync_query = Some(self.app.pet.panel.query.clone());
+                let ordinary = self
+                    .observed
+                    .iter()
+                    .filter(|entry| {
+                        entry["kind"] == "key"
+                            && entry["physical"] == "Code(KeyL)"
+                            && entry["state"] == "Pressed"
+                            && entry["is_synthetic"] == false
+                    })
+                    .count();
+                self.focus_prelude_ordinary_l_presses = Some(ordinary);
                 self.save();
+                assert_eq!(
+                    ordinary, 0,
+                    "controlled focus prelude must not deliver an ordinary KeyL to the app"
+                );
+                assert!(
+                    self.synthetic_seen.load(Ordering::Acquire),
+                    "focus-state key acknowledgement is required"
+                );
                 self.release_ack.store(true, Ordering::Release);
             }
             if self.typed.load(Ordering::Acquire) && !self.query_ack.load(Ordering::Acquire) {
@@ -284,6 +306,7 @@ fn x11_function_commands_follow_synthetic_text_input() {
         keys_released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         release_ack: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         focus_sync_query: None,
+        focus_prelude_ordinary_l_presses: None,
         deadline: Instant::now() + Duration::from_secs(if controlled_focus { 25 } else { 15 }),
         evidence,
     };
@@ -305,6 +328,30 @@ fn held_character_focus(window: std::ffi::c_ulong, seen: &std::sync::atomic::Ato
             revert: c_int,
             time: c_ulong,
         ) -> c_int;
+        fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
+        fn XWarpPointer(
+            display: *mut c_void,
+            source: c_ulong,
+            destination: c_ulong,
+            source_x: c_int,
+            source_y: c_int,
+            source_width: c_uint,
+            source_height: c_uint,
+            destination_x: c_int,
+            destination_y: c_int,
+        ) -> c_int;
+        fn XQueryPointer(
+            display: *mut c_void,
+            window: c_ulong,
+            root: *mut c_ulong,
+            child: *mut c_ulong,
+            root_x: *mut c_int,
+            root_y: *mut c_int,
+            window_x: *mut c_int,
+            window_y: *mut c_int,
+            mask: *mut c_uint,
+        ) -> c_int;
+        fn XGetInputFocus(display: *mut c_void, focus: *mut c_ulong, revert: *mut c_int) -> c_int;
         fn XKeysymToKeycode(display: *mut c_void, symbol: c_ulong) -> u8;
         fn XSync(display: *mut c_void, discard: c_int) -> c_int;
     }
@@ -356,8 +403,46 @@ fn held_character_focus(window: std::ffi::c_ulong, seen: &std::sync::atomic::Ato
             held.shift != 0 && held.letter != 0,
             "fixed synthetic key mappings"
         );
-        XSetInputFocus(display, 1, 0, 0); // X11 PointerRoot: the app has no input focus.
+        // PointerRoot dispatches to the window under the cursor. Move outside
+        // the app first and prove that this private root point has no child;
+        // otherwise the initial held L would be a legitimate app key press.
+        let root = XDefaultRootWindow(display);
+        XWarpPointer(display, 0, root, 0, 0, 0, 0, 1, 1);
         XSync(display, 0);
+        let (mut returned_root, mut child) = (0, 0);
+        let (mut root_x, mut root_y, mut window_x, mut window_y, mut mask) = (0, 0, 0, 0, 0);
+        assert_ne!(
+            XQueryPointer(
+                display,
+                root,
+                &mut returned_root,
+                &mut child,
+                &mut root_x,
+                &mut root_y,
+                &mut window_x,
+                &mut window_y,
+                &mut mask
+            ),
+            0
+        );
+        assert_eq!(
+            (returned_root, child, root_x, root_y),
+            (root, 0, 1, 1),
+            "empty private root point"
+        );
+        assert_eq!(
+            mask & (1 | 4 | 8 | 64),
+            0,
+            "controlled prelude starts without command modifiers held"
+        );
+        XSetInputFocus(display, 1, 0, 0);
+        XSync(display, 0);
+        let (mut focused, mut revert) = (0, 0);
+        XGetInputFocus(display, &mut focused, &mut revert);
+        assert_eq!(
+            focused, 1,
+            "PointerRoot must be established before pressing the held test keys"
+        );
         assert_ne!(XTestFakeKeyEvent(display, held.shift.into(), 1, 0), 0);
         held.shift_down = true;
         assert_ne!(XTestFakeKeyEvent(display, held.letter.into(), 1, 0), 0);
