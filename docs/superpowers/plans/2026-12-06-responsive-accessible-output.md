@@ -39,7 +39,7 @@ Files: `src/accessibility.rs`, `accessibility_tests.rs`, `pet.rs`, `pet_tests.rs
 - [x] Add failing tree/action tests for gallery/history/queue/editing and stale requests.
 - [x] Implement stable bounded trees and route validated commands through Pet. Preserve two-stage clear and queue contracts.
 - [x] Install adapters before windows become visible; queue cross-thread AT actions onto the UI thread.
-- [ ] Verify keyboard navigation, Unicode editing, real provider actions and actual screen reader behavior on Windows; run portable and OS CI checks.
+- [x] Verify keyboard navigation, Unicode editing, real provider actions and actual screen reader behavior on Windows; run portable and OS CI checks. Latest native/portable direct use and NVDA Speech Viewer passed; all OS CI passed at `71a39a96`. VoiceOver/Orca and audio quality remain explicit limits.
 
 ## Task 3: Sustained and constrained validation
 
@@ -47,4 +47,6 @@ Files: `examples/windows_soak.rs`, `scripts/soak_windows.ps1`, validation report
 
 - [x] Build isolated synthetic workload with exact clipboard acknowledgements and process resource samples; fail if singleton is already in use. Private-station creation was denied on this host; the user explicitly authorized exclusive screen/clipboard use in interactive mode.
 - [ ] Pass the normal preflight, then run the same final native candidate for two hours with one CPU and a 512 MiB process limit; check measured thresholds and restart persistence.
-- [ ] Re-run native/portable E2E and release checks. Independently review changes, fix findings and report measured results and remaining limits.
+- [x] Re-run native/portable E2E and release checks. Independently review changes, fix findings and report measured results and remaining limits. Native 321, Portable 305, Store 276 and harness 14 passed, with Clippy/release-policy/all-OS CI. Fresh 180-second normal and 300-second constrained preflights passed; this does not complete the preceding two-hour task.
+
+The first constrained attempt failed at 49.7 minutes and is preserved. Measured gallery decoding was reduced with a bounded compact asset bundle; observers now use different CPUs. The new uninterrupted 7200-second run awaits a reply on extending exclusive screen/clipboard availability beyond the original estimate. Local test apps have exited.
