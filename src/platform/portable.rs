@@ -1365,8 +1365,10 @@ impl PortableApp {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Focus-state synchronization describes already-held keys,
+                // rather than a new text or command action in this surface.
+                if event.state == ElementState::Pressed && !is_synthetic {
                     self.flyout_key(&event);
                 }
             }
@@ -1680,8 +1682,10 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Keep platform/AT preprocessing above, but do not interpret
+                // winit's focus-state synchronization as new app input.
+                if event.state == ElementState::Pressed && !is_synthetic {
                     if self.pet.embedded_panel_open() {
                         self.panel_key(&event);
                     } else if !self.accessibility_key(&event, false) {

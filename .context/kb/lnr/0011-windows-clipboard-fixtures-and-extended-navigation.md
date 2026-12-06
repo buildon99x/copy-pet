@@ -83,3 +83,20 @@ watchdog panic cannot replace the original cause.
 A clipboard-owner fixture must pump its own messages while waiting: an output
 write can synchronously notify its old owner. SMTO_BLOCK on the initiating sent
 message caused a fixture deadlock even though sent WM_NULL probes still replied.
+
+## X11 focus-state key synchronization (2026-12-06)
+
+Linux CI showed `LLinux synthetic`, no matching history rows, and an empty queue
+before any paste shortcut. A real IME-enabled PortableApp fixture isolated one
+`is_synthetic=true` KeyL press carrying `L`, with zero ordinary L presses in the
+focus prelude. It inserted `L`; unchanged typing then produced `LLinux synthetic`.
+No IME commit occurred. winit's focus-state events describe already-held keys;
+they must not trigger app text or commands. Gate both portable keyboard surfaces
+on nonsynthetic presses while retaining platform/AT preprocessing, modifier
+updates and IME commits.
+
+PointerRoot targets the window under the cursor. The controlled fixture must
+move to and verify empty private-root space before holding keys, then balance
+releases on every exit. Otherwise a legitimate initial L contaminates the
+reproduction. Keep exact empty-prefix/search and queue assertions; do not change
+the ordinary driver, add random delays or retry input to hide the failure.
