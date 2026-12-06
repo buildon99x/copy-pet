@@ -22,6 +22,10 @@ on that same acknowledged owner/generation; missing or wrong acquired data fails
 The simulated constrained
 profile uses one logical CPU, below-normal priority and a 512 MiB process job
 memory ceiling; this does not establish performance on physical low-end PCs.
+Constrained mode requires at least two initially available logical CPUs. It
+reserves the lowest available bit for both app launches and pins the whole
+observer/driver process to the other bits. Actual masks/priority/job limits and
+missed-probe diagnostics are recorded; neither 100 ms budget is relaxed.
 Create OUTPUT/cancel to cancel gracefully. Never reuse the profile/output path.
 An existing ClipCat singleton makes startup fail safely; no other app is stopped.
 Physical foreground paste/focus and accessibility require separate E2E evidence.

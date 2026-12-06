@@ -23,6 +23,141 @@ fn pet() -> Pet {
 }
 
 #[test]
+fn gallery_reopen_reuses_compact_assets_without_decoding_unchanged_art() {
+    let mut p = pet();
+    p.open_cat_picker();
+    p.panel_char('2');
+    p.panel_nav(NavKey::Esc);
+    let before = crate::hunter_art::png_decode_count();
+    p.open_cat_picker();
+    assert_eq!(
+        crate::hunter_art::png_decode_count() - before,
+        0,
+        "reopening the same selected cat must reuse its compact assets"
+    );
+    assert_eq!(p.cat_picker.as_ref().unwrap().mode(), 0);
+}
+
+#[test]
+fn gallery_cancelled_highlight_reopen_decodes_only_the_persisted_cat_preview() {
+    let mut p = pet();
+    p.open_cat_picker();
+    p.panel_nav(NavKey::Right);
+    p.panel_char('2');
+    p.panel_nav(NavKey::Esc);
+    let before = crate::hunter_art::png_decode_count();
+    p.open_cat_picker();
+    assert_eq!(
+        crate::hunter_art::png_decode_count() - before,
+        1,
+        "only one mismatched preview is replaced; thumbnails are retained"
+    );
+    assert_eq!(p.cat_picker.as_ref().unwrap().selected, p.cat_kind());
+    assert_eq!(p.cat_picker.as_ref().unwrap().mode(), 0);
+}
+
+#[test]
+fn gallery_assets_have_one_bounded_owner_across_every_close_route() {
+    let paths: [fn(&mut Pet); 7] = [
+        |p| {
+            p.panel_nav(NavKey::Esc);
+        },
+        |p| {
+            p.panel_nav(NavKey::Enter);
+        },
+        |p| p.toggle_panel(),
+        |p| p.open_panel(),
+        |p| p.open_flyout(),
+        |p| {
+            p.apply_accessibility_command(crate::accessibility::Command::Close);
+        },
+        |p| {
+            let l = p.panel.active_layout();
+            p.panel_click(l.card_x + 545.0, l.card_y + 542.0);
+        },
+    ];
+    for close in paths {
+        let mut p = pet();
+        let detailed = p.cat_art.cache_bytes();
+        assert_eq!(detailed, 3_456_000);
+        assert!(p.picker_assets.is_none());
+        p.open_cat_picker();
+        assert!(p.picker_assets.is_none());
+        assert_eq!(p.cat_picker.as_ref().unwrap().cache_bytes(), 1_195_776);
+        p.panel_char('4');
+        p.panel.cursor = Some((400.0, 400.0));
+        close(&mut p);
+        assert!(p.cat_picker.is_none());
+        assert_eq!(p.picker_assets.as_ref().unwrap().cache_bytes(), 1_195_776);
+        let before = crate::hunter_art::png_decode_count();
+        p.open_cat_picker();
+        assert_eq!(crate::hunter_art::png_decode_count() - before, 0);
+        assert!(p.picker_assets.is_none());
+        let picker = p.cat_picker.as_ref().unwrap();
+        assert_eq!(picker.mode(), 0);
+        assert_eq!(picker.selected, p.cat_kind());
+        assert!(p.panel.cursor.is_none());
+        assert_eq!(p.cat_art.cache_bytes(), detailed);
+    }
+}
+
+#[test]
+fn gallery_cached_pixels_match_fresh_rendering_and_follow_applied_or_external_cat_changes() {
+    use crate::{
+        cat::CatKind,
+        cat_picker::{CatPicker, HEIGHT, WIDTH},
+    };
+    let mut p = pet();
+    p.open_cat_picker();
+    p.panel_nav(NavKey::Right);
+    p.panel_char('2');
+    p.panel_nav(NavKey::Enter);
+    assert_eq!(p.cat_kind(), CatKind::Birman);
+    let before = crate::hunter_art::png_decode_count();
+    p.open_cat_picker();
+    assert_eq!(crate::hunter_art::png_decode_count() - before, 0);
+    p.panel_nav(NavKey::Esc);
+    p.select_cat(CatKind::Siamese).unwrap();
+    let before = crate::hunter_art::png_decode_count();
+    p.open_cat_picker();
+    assert_eq!(crate::hunter_art::png_decode_count() - before, 1);
+    assert_eq!(p.cat_picker.as_ref().unwrap().selected, CatKind::Siamese);
+    assert_eq!(p.cat_picker.as_ref().unwrap().mode(), 0);
+    p.panel_nav(NavKey::Esc);
+    p.open_cat_picker();
+    let fresh = CatPicker::new(CatKind::Siamese);
+    for lang in [Lang::En, Lang::Ko] {
+        for density in [1.0, 2.0] {
+            let mut expected =
+                Pixmap::new((WIDTH * density) as u32, (HEIGHT * density) as u32).unwrap();
+            let mut actual = expected.clone();
+            fresh.draw_scaled(&mut expected, (0.0, 0.0), lang, density);
+            p.cat_picker
+                .as_ref()
+                .unwrap()
+                .draw_scaled(&mut actual, (0.0, 0.0), lang, density);
+            assert_eq!(
+                actual.data(),
+                expected.data(),
+                "cached gallery must preserve complete glyph and image pixels"
+            );
+            if let Ok(directory) = std::env::var("CLIPCAT_GALLERY_PREVIEW_DIR") {
+                std::fs::create_dir_all(&directory).unwrap();
+                actual
+                    .save_png(std::path::Path::new(&directory).join(format!(
+                        "gallery-{}-{}x.png",
+                        lang.code(),
+                        density
+                    )))
+                    .unwrap();
+            }
+        }
+    }
+    assert_eq!(p.cat_art.cache_bytes(), 3_456_000);
+    assert_eq!(p.cat_picker.as_ref().unwrap().cache_bytes(), 1_195_776);
+}
+
+#[test]
 fn image_picks_carry_selected_row_identity_when_deleted_copies_are_restored() {
     let mut p = pet();
     let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
@@ -33,13 +168,25 @@ fn image_picks_carry_selected_row_identity_when_deleted_copies_are_restored() {
     let selected = p.clips.by_index(0).unwrap().clone();
     p.clips.undo_delete();
     assert_eq!(p.clips.len(), 2);
-    assert_eq!(p.clips.by_index(0).unwrap().id, first, "restored identical image precedes the chosen row");
+    assert_eq!(
+        p.clips.by_index(0).unwrap().id,
+        first,
+        "restored identical image precedes the chosen row"
+    );
     p.open_panel();
     let pick = p.run_action(PanelAction::Copy(selected.id)).unwrap();
-    assert_eq!(pick.origin, Some((selected.id, selected.image_generation)), "image bytes cannot identify the selected history row");
+    assert_eq!(
+        pick.origin,
+        Some((selected.id, selected.image_generation)),
+        "image bytes cannot identify the selected history row"
+    );
     p.panel.queue.toggle(&selected);
     let queued = p.next_queue_pick().unwrap();
-    assert_eq!(queued.origin, Some((selected.id, selected.image_generation)), "queued output must retain its snapshot identity");
+    assert_eq!(
+        queued.origin,
+        Some((selected.id, selected.image_generation)),
+        "queued output must retain its snapshot identity"
+    );
 }
 
 #[test]
@@ -50,7 +197,10 @@ fn accessibility_commands_preserve_paste_and_editor_contracts() {
     p.open_panel();
     let id = p.panel.selected_id(&p.clips).unwrap();
     p.apply_accessibility_command(A::BeginTags(id));
-    p.apply_accessibility_command(A::SetTagsDraft { id, value: "work, 고양이".into() });
+    p.apply_accessibility_command(A::SetTagsDraft {
+        id,
+        value: "work, 고양이".into(),
+    });
     p.apply_accessibility_command(A::Navigation(NavKey::Enter));
     assert_eq!(p.clips.get(id).unwrap().tags, vec!["work", "고양이"]);
     p.apply_accessibility_command(A::SetSearch("한글".into()));

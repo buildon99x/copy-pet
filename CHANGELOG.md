@@ -28,6 +28,7 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 - Exclude future clipboard captures by application and automatically remove unpinned clips after 1, 7 or 30 days. Windows and macOS also skip supported confidential clipboard markers.
 
 ### Fixed
+- Open the cat gallery faster when returning to it, while keeping the selected cat and preview up to date.
 - Avoid duplicate search characters and unintended shortcuts when a portable window gains focus while a key is already held.
 - Select and replace the complete search query with Ctrl/Cmd+A, including Korean and emoji text, without requiring control navigation mode.
 - Keep Windows image output responsive while large images are prepared, and cancel stale output when the clipboard or destination changes. Preserve queue progress when preparation or focus restoration fails.

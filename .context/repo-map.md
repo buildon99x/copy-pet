@@ -73,6 +73,7 @@ src/
 examples/preview.rs    renders representative frames to PNGs (headless review)
 examples/font_diagnostics.rs  selected font face/weight/coverage inventory and samples
 examples/review_at_density.rs  actual renderer 1x/2x clipboard/gallery previews
+examples/gallery_headless_bench.rs  isolated release gallery construction/render cost breakdown
 examples/prepare_cat_atlas.rs  offline measured sprite extraction and foot alignment
 tests/e2e.rs           end-to-end core flows through the public Pet API
 tests/release_script.rs  e2e of scripts/release.sh in a scratch git repo (unix)

@@ -65,6 +65,97 @@ mod native {
     static EDITOR_EMPTY_PASTES: AtomicU64 = AtomicU64::new(0);
     static EDITOR_BUSY_OPENS: AtomicU64 = AtomicU64::new(0);
     static SECONDARY_BUSY_OPENS: AtomicU64 = AtomicU64::new(0);
+    #[derive(Clone, Copy)]
+    struct ActiveCommand {
+        message: u32,
+        wparam: usize,
+        cycle: u64,
+        stage: u32,
+        start_utc_us: u64,
+    }
+    static ACTIVE_COMMAND: Mutex<Option<ActiveCommand>> = Mutex::new(None);
+    fn utc_us() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64
+    }
+    fn active_command_value(command: Option<ActiveCommand>) -> Value {
+        command.map_or(Value::Null,|c|json!({"message":c.message,"wparam":c.wparam,"cycle":c.cycle,"stage":c.stage,"start_utc_us":c.start_utc_us}))
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CoreIsolation {
+        initial: usize,
+        helper: usize,
+        app: usize,
+    }
+    fn select_core_isolation(initial: usize) -> Option<CoreIsolation> {
+        if initial.count_ones() < 2 {
+            return None;
+        }
+        let app = initial & initial.wrapping_neg();
+        Some(CoreIsolation {
+            initial,
+            helper: initial & !app,
+            app,
+        })
+    }
+    unsafe fn isolate_observer_cores(out: &Path) -> CoreIsolation {
+        let mut initial = 0;
+        let mut system = 0;
+        check(
+            GetProcessAffinityMask(GetCurrentProcess(), &mut initial, &mut system),
+            "initial available helper cores",
+        );
+        let cores = select_core_isolation(initial)
+            .expect("constrained isolation requires at least two available logical CPUs");
+        check(
+            SetProcessAffinityMask(GetCurrentProcess(), cores.helper),
+            "exclude reserved app CPU from all helper threads",
+        );
+        let mut actual = 0;
+        check(
+            GetProcessAffinityMask(GetCurrentProcess(), &mut actual, &mut system),
+            "verify helper CPU isolation",
+        );
+        assert_eq!(
+            actual, cores.helper,
+            "helper affinity isolation must apply exactly"
+        );
+        fs::write(out.join("core-isolation.json"),json!({"initial_available_mask":cores.initial,"helper_actual_mask":actual,
+            "reserved_app_mask":cores.app,"system_mask":system,"helper_excludes_app_core":actual & cores.app ==0}).to_string()).unwrap();
+        cores
+    }
+    unsafe fn thread_cpu_ms(thread: HANDLE) -> Option<f64> {
+        let mut times: [FILETIME; 4] = zeroed();
+        (GetThreadTimes(
+            thread,
+            &mut times[0],
+            &mut times[1],
+            &mut times[2],
+            &mut times[3],
+        ) != 0)
+            .then(|| {
+                times[2..]
+                    .iter()
+                    .map(|t| {
+                        (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) as f64
+                            / 10000.0
+                    })
+                    .sum()
+            })
+    }
+    unsafe fn affinity_context(process: HANDLE) -> Value {
+        let mut mask = 0;
+        let mut system = 0;
+        if GetProcessAffinityMask(process, &mut mask, &mut system) == 0 {
+            return json!({"query_error":GetLastError()});
+        }
+        json!({"process_mask":mask,"system_mask":system,"priority_class":GetPriorityClass(process)})
+    }
+    fn heartbeat_missed(responded: bool, elapsed: Duration) -> bool {
+        !responded || elapsed > Duration::from_millis(100)
+    }
     const CHECKPOINT_FORMAT: &str = "ClipCat Synthetic Soak Ownership";
     fn ownership_checkpoint(format: u32) -> Vec<(u32, Vec<u8>)> {
         assert!(
@@ -230,6 +321,13 @@ mod native {
             bytes: u32,
         ) -> BOOL;
         fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> BOOL;
+        fn QueryInformationJobObject(
+            job: HANDLE,
+            class: u32,
+            data: *mut c_void,
+            bytes: u32,
+            returned: *mut u32,
+        ) -> BOOL;
         fn K32GetProcessMemoryInfo(process: HANDLE, data: *mut Memory, bytes: u32) -> BOOL;
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
         fn Thread32First(snapshot: HANDLE, entry: *mut ThreadEntry) -> BOOL;
@@ -359,11 +457,21 @@ mod native {
         pump_owned_messages();
         let mut result = 0;
         let before_clipboard = clipboard_metadata();
+        let start_utc_us = utc_us();
+        *ACTIVE_COMMAND.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveCommand {
+            message: m,
+            wparam: w,
+            cycle: CURRENT_CYCLE.load(Ordering::Acquire),
+            stage: CURRENT_STAGE.load(Ordering::Acquire),
+            start_utc_us,
+        });
         SetLastError(0);
         let began = Instant::now();
         let response = SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG, 3000, &mut result);
         let error = GetLastError();
         let elapsed = began.elapsed();
+        let end_utc_us = utc_us();
+        *ACTIVE_COMMAND.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
         if !matches!(m, WM_NULL | WM_QUERYENDSESSION) {
             MAX_MUTATING_DISPATCH_US.fetch_max(elapsed.as_micros() as u64, Ordering::AcqRel);
@@ -380,6 +488,7 @@ mod native {
                 log,
                 "{}",
                 json!({"hwnd":format!("{h:p}"),"message":m,"wparam":w,
+                "start_utc_us":start_utc_us,"end_utc_us":end_utc_us,
                 "cycle":CURRENT_CYCLE.load(Ordering::Acquire),"stage":CURRENT_STAGE.load(Ordering::Acquire),
                 "clipboard_before":before_clipboard,"clipboard_after":clipboard_metadata(),
                 "elapsed_ms":elapsed_ms,"responded":response!=0,"win32_error":error})
@@ -423,7 +532,13 @@ mod native {
         }
     }
     impl Process {
-        unsafe fn launch(binary: &Path, desktop: &str, constrained: bool) -> Self {
+        unsafe fn launch(
+            binary: &Path,
+            desktop: &str,
+            constrained: bool,
+            cores: Option<CoreIsolation>,
+            out: &Path,
+        ) -> Self {
             check_clipboard_ownership();
             let job = CreateJobObjectW(null(), null());
             assert!(!job.is_null());
@@ -483,6 +598,21 @@ mod native {
                 "child priority",
             );
             if constrained {
+                let cores = cores.expect("reserved app core selected before helper pinning");
+                let mut helper_actual = 0;
+                let mut helper_system = 0;
+                check(
+                    GetProcessAffinityMask(
+                        GetCurrentProcess(),
+                        &mut helper_actual,
+                        &mut helper_system,
+                    ),
+                    "verify helper mask before child launch",
+                );
+                assert_eq!(
+                    helper_actual, cores.helper,
+                    "helper mask changed after isolation"
+                );
                 let mut process_mask = 0;
                 let mut system_mask = 0;
                 check(
@@ -494,12 +624,57 @@ mod native {
                     "available affinity",
                 );
                 check(
-                    SetProcessAffinityMask(
-                        child.info.hProcess,
-                        process_mask & process_mask.wrapping_neg(),
-                    ),
+                    SetProcessAffinityMask(child.info.hProcess, cores.app),
                     "one logical CPU affinity",
                 );
+                assert!(
+                    cores.app & system_mask == cores.app,
+                    "reserved app CPU must remain available in system mask"
+                );
+                let inherited_mask = process_mask;
+                check(
+                    GetProcessAffinityMask(
+                        child.info.hProcess,
+                        &mut process_mask,
+                        &mut system_mask,
+                    ),
+                    "verify reserved child CPU",
+                );
+                assert_eq!(
+                    process_mask, cores.app,
+                    "both child launches must use same saved app core"
+                );
+                let priority = GetPriorityClass(child.info.hProcess);
+                assert_eq!(
+                    priority, BELOW_NORMAL_PRIORITY_CLASS,
+                    "verify constrained child priority"
+                );
+                let mut actual_limits = ExtendedJob::default();
+                let mut returned = 0;
+                check(
+                    QueryInformationJobObject(
+                        job,
+                        9,
+                        &mut actual_limits as *mut _ as _,
+                        size_of::<ExtendedJob>() as u32,
+                        &mut returned,
+                    ),
+                    "verify child job limits",
+                );
+                assert_eq!(
+                    actual_limits.process_memory,
+                    512 * 1024 * 1024,
+                    "verify process memory ceiling"
+                );
+                assert_eq!(
+                    actual_limits.basic.flags & 0x2100,
+                    0x2100,
+                    "verify memory and kill-on-close job flags"
+                );
+                fs::write(out.join(format!("child-{}-runtime.json",child.info.dwProcessId)),json!({"pid":child.info.dwProcessId,
+                    "inherited_mask":inherited_mask,"app_actual_mask":process_mask,"reserved_app_mask":cores.app,
+                    "helper_actual_mask":helper_actual,"priority_class":priority,
+                    "job_process_memory_bytes":actual_limits.process_memory,"job_flags":actual_limits.basic.flags}).to_string()).unwrap();
             }
             {
                 let mut registered = CHILD.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -951,18 +1126,54 @@ mod native {
                 main as usize,
             );
             let file = File::create(out.join("samples.jsonl")).unwrap();
+            let slow_file = File::create(out.join("slow-probes.jsonl")).unwrap();
+            let context_path = out.join("monitor-runtime.json");
+            let ui_thread_id = GetWindowThreadProcessId(main, null_mut());
             let join = thread::spawn(move || {
                 let mut file = BufWriter::new(file);
+                let mut slow_file = BufWriter::new(slow_file);
+                struct QueryThread(HANDLE);
+                impl Drop for QueryThread {
+                    fn drop(&mut self) {
+                        unsafe {
+                            CloseHandle(self.0);
+                        }
+                    }
+                }
+                let ui_thread = QueryThread(OpenThread(
+                    THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    ui_thread_id,
+                ));
+                assert!(
+                    !ui_thread.0.is_null(),
+                    "query only the owned child UI thread"
+                );
+                fs::write(context_path,json!({"observer_thread":GetCurrentThreadId(),"target_ui_thread":ui_thread_id,
+                    "helper":affinity_context(GetCurrentProcess()),"target":affinity_context(process as HANDLE),
+                    "cpu_sampling":"GetThreadTimes before and after each probe; diagnostics written only for missed probes"}).to_string()).unwrap();
                 let start = Instant::now();
                 let mut next = Instant::now();
                 let mut samples = Vec::new();
                 let mut misses = 0;
                 let mut max_ms = 0.0f64;
                 let mut beats = 0;
+                let mut previous_end = start;
+                let mut previous_sample = Value::Null;
                 while !stopper.load(Ordering::Acquire) {
                     check_clipboard_ownership();
+                    let phase_start = phase_reader.load(Ordering::Acquire);
+                    let cycle_start = CURRENT_CYCLE.load(Ordering::Acquire);
+                    let stage_start = CURRENT_STAGE.load(Ordering::Acquire);
+                    let active_start = *ACTIVE_COMMAND.lock().unwrap_or_else(|p| p.into_inner());
+                    let target_cpu_before = thread_cpu_ms(ui_thread.0);
+                    let observer_cpu_before = thread_cpu_ms(GetCurrentThread());
+                    let observer_core_start = GetCurrentProcessorNumber();
+                    let start_utc_us = utc_us();
                     let began = Instant::now();
+                    let prior_gap_ms = began.duration_since(previous_end).as_secs_f64() * 1000.0;
                     let mut result = 0;
+                    SetLastError(0);
                     let response = SendMessageTimeoutW(
                         hwnd as HWND,
                         WM_NULL,
@@ -972,11 +1183,31 @@ mod native {
                         100,
                         &mut result,
                     ) != 0;
-                    let ms = began.elapsed().as_secs_f64() * 1000.0;
+                    let error = GetLastError();
+                    let elapsed = began.elapsed();
+                    previous_end = began + elapsed;
+                    let end_utc_us = utc_us();
+                    let target_cpu_after = thread_cpu_ms(ui_thread.0);
+                    let observer_cpu_after = thread_cpu_ms(GetCurrentThread());
+                    let ms = elapsed.as_secs_f64() * 1000.0;
                     max_ms = max_ms.max(ms);
                     beats += 1;
-                    if !response || ms > 100.0 {
+                    if heartbeat_missed(response, elapsed) {
                         misses += 1;
+                        writeln!(slow_file,"{}",json!({"probe":beats,"responded":response,"win32_error":error,"reply_value":result,
+                            "elapsed_ms":ms,"budget_ms":100,"start_utc_us":start_utc_us,"end_utc_us":end_utc_us,
+                            "probe_start_seconds":began.duration_since(start).as_secs_f64(),"probe_end_seconds":previous_end.duration_since(start).as_secs_f64(),
+                            "previous_probe_gap_ms":prior_gap_ms,"phase_start":phase_start,"phase_end":phase_reader.load(Ordering::Acquire),
+                            "cycle_start":cycle_start,"cycle_end":CURRENT_CYCLE.load(Ordering::Acquire),
+                            "stage_start":stage_start,"stage_end":CURRENT_STAGE.load(Ordering::Acquire),
+                            "active_command_start":active_command_value(active_start),"active_command_end":active_command_value(*ACTIVE_COMMAND.lock().unwrap_or_else(|p|p.into_inner())),
+                            "target_ui_cpu_ms_before":target_cpu_before,"target_ui_cpu_ms_after":target_cpu_after,
+                            "target_ui_cpu_ms_delta":target_cpu_after.zip(target_cpu_before).map(|(a,b)|a-b),
+                            "observer_cpu_ms_delta":observer_cpu_after.zip(observer_cpu_before).map(|(a,b)|a-b),
+                            "observer_core_start":observer_core_start,"observer_core_end":GetCurrentProcessorNumber(),
+                            "helper":affinity_context(GetCurrentProcess()),"target":affinity_context(process as HANDLE),
+                            "previous_sample":previous_sample})).unwrap();
+                        slow_file.flush().unwrap();
                     }
                     if Instant::now() >= next {
                         let (memory, handles, gdi, threads) = resources(process as HANDLE, pid);
@@ -999,6 +1230,8 @@ mod native {
                             })
                             .sum();
                         let seconds = start.elapsed().as_secs_f64();
+                        previous_sample = json!({"seconds":seconds,"cpu_ms":cpu_ms,"phase":phase_reader.load(Ordering::Acquire),
+                            "private_bytes":memory.private,"working_set":memory.ws,"handles":handles,"gdi":gdi,"threads":threads});
                         writeln!(file,"{}",json!({"seconds":seconds,"phase":phase_reader.load(Ordering::Acquire),
                             "cpu_ms":cpu_ms,"private_bytes":memory.private,"working_set":memory.ws,"handles":handles,
                             "gdi":gdi,"threads":threads,"heartbeats":beats,"missed_100ms":misses,"max_reply_ms":max_ms})).unwrap();
@@ -1066,6 +1299,23 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn core_isolation_reserves_initial_lowest_bit_and_requires_spare_core() {
+            assert_eq!(select_core_isolation(0), None);
+            assert_eq!(select_core_isolation(1), None);
+            let cores = select_core_isolation(0b1010).unwrap();
+            assert_eq!(cores.app, 0b0010);
+            assert_eq!(cores.helper, 0b1000);
+            assert_eq!(cores.app & cores.helper, 0);
+            assert_eq!(cores.app | cores.helper, cores.initial);
+            assert_eq!(select_core_isolation(0b1111).unwrap().app, 1);
+        }
+        #[test]
+        fn heartbeat_budget_stays_exactly_one_hundred_ms_including_late_success() {
+            assert!(!heartbeat_missed(true, Duration::from_millis(100)));
+            assert!(heartbeat_missed(true, Duration::from_micros(100001)));
+            assert!(heartbeat_missed(false, Duration::from_millis(1)));
+        }
         #[test]
         fn paste_retry_is_empty_only_generation_bound_and_time_bounded() {
             assert!(paste_retry_allowed(true, true, 1, Duration::from_millis(1)));
@@ -1350,6 +1600,7 @@ mod native {
             assert!(matches!(args[5].as_str(), "normal" | "constrained"));
             let constrained = args[5] == "constrained";
             fs::create_dir_all(&out).unwrap();
+            let cores = constrained.then(|| isolate_observer_cores(&out));
             fs::write(
                 out.join("execution-token.json"),
                 execution_token().to_string(),
@@ -1528,7 +1779,7 @@ mod native {
             // and is not stopped when the UI-heartbeat monitor finishes.
             let ownership_watchdog =
                 interactive.then(|| OwnershipWatchdog::start(check_clipboard_ownership));
-            let child = Process::launch(&binary, &desktop_name, constrained);
+            let child = Process::launch(&binary, &desktop_name, constrained, cores, &out);
             let main = main_window(&child);
             let editor = CreateWindowExW(
                 0,
@@ -1576,6 +1827,8 @@ mod native {
             "ownership_checkpoint_format":CHECKPOINT_FORMAT,"ownership_checkpoint_capturable":false,
             "heartbeat_interval_ms":10,"sample_interval_seconds":1,"memory_limit_mib":if constrained{Some(512)}else{None},
             "affinity_logical_cpus":if constrained{Some(1)}else{None},"priority":if constrained{"below_normal"}else{"normal"},
+            "core_isolation":cores.map(|c|json!({"initial_available_mask":c.initial,"helper_actual_mask":c.helper,"reserved_app_mask":c.app})),
+            "slow_probe_diagnostics":{"file":"slow-probes.jsonl","logging":"only failed or over-100ms probes","thread_cpu_sampling":"GetThreadTimes before/after each probe","budget_ms":100},
             "image_input":{"width":2048,"height":1536,"png_bytes":png.len(),"pattern":"deterministic RGB noise"},
             "phase_labels":{"0":"idle","1":"text capture/output","2":"rich capture/output","3":"large image capture/output","4":"panel transitions","5":"gallery transitions"},
             "scope":if interactive{"foreground native messages on current desktop; shared clipboard; owned EDIT WM_PASTE; physical focus/SendInput and visible a11y are separate acceptance flows"}else{"background native messages; owned EDIT WM_PASTE; physical focus/SendInput and visible a11y are separate acceptance flows"}}).to_string()).unwrap();
@@ -1782,7 +2035,7 @@ mod native {
             }
             // Restart with the same isolated history, query the real app, and close
             // gracefully again. This verifies load+save, not just file existence.
-            let restarted = Process::launch(&binary, &desktop_name, constrained);
+            let restarted = Process::launch(&binary, &desktop_name, constrained, cores, &out);
             let main = main_window(&restarted);
             if have_accepted {
                 // A file reread cannot prove that the restarted process loaded the

@@ -21,3 +21,4 @@ before touching the related area.
 | [0011](0011-windows-clipboard-fixtures-and-extended-navigation.md) | Retry fixture locks; distinguish extended navigation from keypad input | Windows validation |
 | [0012](0012-bounded-image-capture-worker.md) | Reserve raw and output bytes before copying; preserve FIFO and privacy epochs | Windows performance |
 | [0013](0013-painted-ui-accessibility-contracts.md) | Real provider actions, stable identities, Unicode editing and nonblocking focus | Accessibility / Windows output |
+| [0014](0014-gallery-reopen-decode-cost.md) | Repeated thumbnail atlas decoding consumed gallery input headroom | Gallery / performance |

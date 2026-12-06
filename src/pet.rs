@@ -107,6 +107,8 @@ pub struct Pet {
     pub st: Persist,
     cat_art: crate::hunter_art::CatArt,
     pub cat_picker: Option<crate::cat_picker::CatPicker>,
+    /// Compact gallery pixels only; moved into the picker while it is open.
+    picker_assets: Option<crate::cat_picker::PickerAssets>,
     pub clips: ClipStore,
     queue_ticket: Option<QueueTicket>,
     pub workbench: crate::ai_workbench::Workbench,
@@ -185,6 +187,7 @@ impl Pet {
             capture_boundary: Default::default(),
             cat_art,
             cat_picker: None,
+            picker_assets: None,
             st,
             clips,
             workbench: crate::ai_workbench::Workbench::load(),
@@ -1877,7 +1880,9 @@ impl Pet {
         if self.cat_picker.is_some() { return; }
         if self.flyout { self.close_flyout(); }
         self.open_panel();
-        let mut picker = crate::cat_picker::CatPicker::new(self.cat_kind());
+        let mut picker = crate::cat_picker::CatPicker::with_cached_assets(
+            self.cat_kind(), self.picker_assets.take());
+        self.panel.cursor = None;
         picker.previous_size = (self.panel.w, self.panel.h);
         self.relayout(|p| { p.panel.w = crate::cat_picker::WIDTH; p.panel.h = crate::cat_picker::HEIGHT; });
         self.cat_picker = Some(picker);
@@ -1887,7 +1892,9 @@ impl Pet {
 
     fn close_cat_picker(&mut self) {
         if let Some(picker) = self.cat_picker.take() {
-            self.relayout(|p| { p.panel.w = picker.previous_size.0; p.panel.h = picker.previous_size.1; });
+            let previous_size = picker.previous_size;
+            self.picker_assets = Some(picker.into_assets());
+            self.relayout(|p| { p.panel.w = previous_size.0; p.panel.h = previous_size.1; });
             self.dismiss_panel();
         }
     }
