@@ -8,7 +8,6 @@ use winit::event_loop::EventLoopProxy;
 #[derive(Debug)]
 pub enum HotkeyEvent {
     OpenPanel,
-    QueueNext,
 }
 
 #[cfg(target_os = "macos")]
@@ -41,12 +40,8 @@ impl RegisteredHotkey {
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                while let Some(slot) = native.as_mut().and_then(|n| n.poll()) {
-                    let _ = proxy.send_event(if slot == 0 {
-                        HotkeyEvent::OpenPanel
-                    } else {
-                        HotkeyEvent::QueueNext
-                    });
+                while native.as_mut().and_then(|n| n.poll()).is_some() {
+                    let _ = proxy.send_event(HotkeyEvent::OpenPanel);
                 }
             }
         });
@@ -58,9 +53,7 @@ impl RegisteredHotkey {
     pub fn bind(&mut self, hk: Hotkey) -> bool {
         self.bind_slot(0, Some(hk))
     }
-    pub fn bind_queue(&mut self, hk: Option<Hotkey>) -> bool {
-        self.bind_slot(1, hk)
-    }
+
 
     fn bind_slot(&mut self, slot: usize, hk: Option<Hotkey>) -> bool {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -114,7 +107,7 @@ mod native {
                     PM_REMOVE,
                 ) != 0
                 {
-                    if (1..=2).contains(&msg.wParam) {
+                    if msg.wParam == 1 {
                         return Some(msg.wParam - 1);
                     }
                 }
@@ -127,7 +120,6 @@ mod native {
             // SAFETY: registration and teardown share the owning message-loop thread.
             unsafe {
                 UnregisterHotKey(std::ptr::null_mut(), 1);
-                UnregisterHotKey(std::ptr::null_mut(), 2);
             }
         }
     }
@@ -176,7 +168,6 @@ mod native {
     #[link(name = "X11")]
     extern "C" {
         fn XOpenDisplay(name: *const c_char) -> *mut Display;
-        fn XkbSetDetectableAutoRepeat(d: *mut Display, on: c_int, supported: *mut c_int) -> c_int;
         fn XCloseDisplay(d: *mut Display) -> c_int;
         fn XDefaultRootWindow(d: *mut Display) -> c_ulong;
         fn XKeysymToKeycode(d: *mut Display, sym: c_ulong) -> u8;
@@ -217,10 +208,8 @@ mod native {
     pub struct Native {
         display: *mut Display,
         root: c_ulong,
-        keys: [u8; 2],
-        queue_pressed: bool,
-        detectable_repeat: bool,
-        modifiers: [Vec<u32>; 2],
+        keys: [u8; 1],
+        modifiers: [Vec<u32>; 1],
     }
     impl Native {
         pub fn new() -> Option<Self> {
@@ -239,23 +228,16 @@ mod native {
                 }
                 OUR_DISPLAY.store(display, Ordering::SeqCst);
                 *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = XSetErrorHandler(Some(error));
-                let mut supported = 0;
-                let detectable_repeat =
-                    XkbSetDetectableAutoRepeat(display, 1, &mut supported) != 0 && supported != 0;
                 Some(Self {
-                    detectable_repeat,
                     display,
                     root: XDefaultRootWindow(display),
-                    keys: [0; 2],
-                    queue_pressed: false,
+                    keys: [0; 1],
                     modifiers: Default::default(),
                 })
             }
         }
         fn clear(&mut self, slot: usize) {
-            if slot == 1 {
-                self.queue_pressed = false;
-            }
+
             // SAFETY: this worker owns the live display and every stored grab.
             unsafe {
                 for mods in self.modifiers[slot].drain(..) {
@@ -272,9 +254,7 @@ mod native {
                 let Some(hk) = hk else {
                     return true;
                 };
-                if slot == 1 && !self.detectable_repeat {
-                    return false;
-                }
+
                 FAILED.store(false, Ordering::SeqCst);
                 self.keys[slot] =
                     XKeysymToKeycode(self.display, hk.key.to_ascii_lowercase() as c_ulong);
@@ -304,12 +284,7 @@ mod native {
                 for mask in 0..256 {
                     if mask & !locks == 0 {
                         let mods = base | mask;
-                        if self.keys[1 - slot] == self.keys[slot]
-                            && self.modifiers[1 - slot].contains(&mods)
-                        {
-                            self.clear(slot);
-                            return false;
-                        }
+
                         if !self.modifiers[slot].contains(&mods) {
                             XGrabKey(
                                 self.display,
@@ -341,25 +316,9 @@ mod native {
                     XNextEvent(self.display, &mut event);
                     // XEvent.type is int, not long (works on either endian).
                     let key = &*event.as_ptr().cast::<KeyEvent>();
-                    // A passive X11 grab lasts until the triggering key is
-                    // released. Dispatch paste after release so synthesized
-                    // Ctrl+V reaches the external window rather than our grab.
-                    if key.kind == 3 && key.keycode == u32::from(self.keys[1]) && self.queue_pressed
-                    {
-                        self.queue_pressed = false;
-                        return Some(1);
-                    }
-                    if key.kind == 2 {
-                        for slot in 0..2 {
-                            if key.keycode == u32::from(self.keys[slot])
-                                && self.modifiers[slot].contains(&(key.state & 0xff))
-                            {
-                                if slot == 0 {
-                                    return Some(slot);
-                                }
-                                self.queue_pressed = true;
-                            }
-                        }
+                    if key.kind == 2 && key.keycode == u32::from(self.keys[0])
+                        && self.modifiers[0].contains(&(key.state & 0xff)) {
+                        return Some(0);
                     }
                 }
             }
@@ -375,13 +334,6 @@ mod native {
             let mut native = Native::new().expect("X11 display");
             let hk = Hotkey::from_spec("ctrl+alt+k");
             assert!(native.bind(0, Some(hk)));
-            assert!(native.bind(1, Some(Hotkey::from_spec("ctrl+alt+j"))));
-            assert!(
-                !native.bind(1, Some(hk)),
-                "reserved panel slot survives a conflicting queue chord"
-            );
-            assert!(!native.modifiers[0].is_empty());
-            assert!(native.bind(1, None));
 
             unsafe {
                 let other = XOpenDisplay(std::ptr::null());
@@ -418,7 +370,6 @@ mod native {
             // SAFETY: no display use remains after this owning worker exits.
             unsafe {
                 self.clear(0);
-                self.clear(1);
                 XCloseDisplay(self.display);
                 let previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()).take();
                 XSetErrorHandler(previous);

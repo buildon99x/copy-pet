@@ -44,8 +44,8 @@ impl Lang {
 
 #[derive(Clone, Copy)]
 pub enum AccessibilityText {
-    Copy, PetCat, ScrollHistory, ScrollQueue, KeyboardMode, More, PasteText, Delete, Tags, Search, SourceAll, ListView, CardView,
-    QueuePending, QueueDone, ChangeShortcut, Companion, Undo,
+    Copy, PetCat, ScrollHistory, KeyboardMode, More, PasteText, Delete, Tags, Search, SourceAll, ListView, CardView,
+    Companion, Undo,
 }
 pub fn accessibility(lang: Lang, text: AccessibilityText) -> &'static str {
     use AccessibilityText::*;
@@ -53,7 +53,6 @@ pub fn accessibility(lang: Lang, text: AccessibilityText) -> &'static str {
         Copy => ("Copy clip", "클립 복사"),
         PetCat => ("Pet the cat", "고양이 쓰다듬기"),
         ScrollHistory => ("Scroll clipboard history", "클립보드 기록 스크롤"),
-        ScrollQueue => ("Scroll queue", "대기열 스크롤"),
         KeyboardMode => ("Ctrl+F6 controls · Tab/Shift+Tab moves focus · Enter activates · Esc exits", "Ctrl+F6 컨트롤 탐색 · Tab/Shift+Tab 초점 이동 · Enter 실행 · Esc 종료"),
         More => ("More actions", "추가 동작"),
         PasteText => ("Paste as plain text", "일반 텍스트로 붙여넣기"),
@@ -63,9 +62,6 @@ pub fn accessibility(lang: Lang, text: AccessibilityText) -> &'static str {
         SourceAll => ("All sources", "모든 앱"),
         ListView => ("List view", "목록 보기"),
         CardView => ("Card view", "카드 보기"),
-        QueuePending => ("Pending", "대기 중"),
-        QueueDone => ("Completed", "완료"),
-        ChangeShortcut => ("Change shortcut", "단축키 변경"),
         Companion => ("ClipCat companion", "ClipCat 고양이 동반자"),
         Undo => ("Undo deletion", "삭제 취소"),
     };
@@ -916,89 +912,6 @@ pub fn source_status(lang: Lang, name: &str, excluded: bool) -> String {
         (Lang::En, false) => format!("{name} · capture enabled"),
         (Lang::Ko, true) => format!("{name} · 수집 제외"),
         (Lang::Ko, false) => format!("{name} · 수집 허용"),
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum QueueText {
-    ImageUnsupported,
-    Failed,
-    Full,
-    Excluded,
-    TextOnly,
-    NextKey,
-    ShortcutFailed,
-    QueueEmpty,
-    QueueCompleted,
-    Pasted,
-    Target,
-}
-
-pub fn queue_text(lang: Lang, msg: QueueText) -> &'static str {
-    use QueueText::*;
-    match (lang, msg) {
-        (Lang::En, ImageUnsupported) => "Queued images require Windows native. Item kept.",
-        (Lang::Ko, ImageUnsupported) => "이미지는 Windows 네이티브에서 붙여넣으세요. 항목을 유지합니다.",
-        (Lang::En, Failed) => "Paste failed. The item is still queued.",
-        (Lang::Ko, Failed) => "붙여넣기에 실패했습니다. 항목은 대기 중입니다.",
-        (Lang::En, Target) => "Focus the destination, then press the queue shortcut.",
-        (Lang::Ko, Target) => "대상 창에서 대기열 단축키를 누르세요.",
-        (Lang::En, Full) => "Queue full (16 items)",
-        (Lang::Ko, Full) => "대기열이 가득 찼습니다 (16개)",
-        (Lang::En, Excluded) => "Capture privacy settings prevent adding this clip.",
-        (Lang::Ko, Excluded) => "수집 보호 설정으로 이 항목을 추가할 수 없습니다.",
-        (Lang::En, TextOnly) => "Combine requires one or more text clips.",
-        (Lang::Ko, TextOnly) => "합치려면 텍스트 항목만 선택하세요.",
-        (Lang::En, ShortcutFailed) if cfg!(target_os = "macos") || cfg!(all(windows, not(feature = "portable")))
-            => "Unavailable · F7 change · Enter paste",
-        (Lang::Ko, ShortcutFailed) if cfg!(target_os = "macos") || cfg!(all(windows, not(feature = "portable")))
-            => "사용 불가 · F7 변경 · Enter 붙여넣기",
-        (Lang::En, ShortcutFailed) => "Unavailable · F7 change shortcut",
-        (Lang::Ko, ShortcutFailed) => "사용 불가 · F7로 단축키 변경",
-        (Lang::En, QueueEmpty) => "Back F2 to add items",
-        (Lang::Ko, QueueEmpty) => "목록 F2에서 항목을 추가하세요",
-        (Lang::En, QueueCompleted) => "All pasted · F5 replay · F7 change",
-        (Lang::Ko, QueueCompleted) => "모두 붙여넣음 · F5 다시 · F7 변경",
-        (Lang::En, Pasted) => "Done",
-        (Lang::Ko, Pasted) => "완료",
-        (Lang::En, NextKey) => "Next paste · change F7",
-        (Lang::Ko, NextKey) => "다음 붙여넣기 · 변경 F7",
-    }
-}
-
-pub fn queue_button(lang: Lang, key: crate::panel::NavKey, open: bool) -> &'static str {
-    use crate::panel::NavKey::*;
-    let (en, ko) = match key {
-        QueueView if open => ("Back F2", "목록 F2"),
-        QueueView => ("Queue F2", "대기열 F2"),
-        QueueAdd => ("Add/remove F3", "추가/제거 F3"),
-        Left => ("Earlier ←", "앞으로 ←"),
-        Right => ("Later →", "뒤로 →"),
-        Delete => ("Remove Del", "제거 Del"),
-        QueueReset => ("Clear F4", "비우기 F4"),
-        Enter => ("Next Enter", "다음 Enter"),
-        QueueReplay => ("Replay F5", "다시 F5"),
-        QueueCombine => ("Combine F6", "합치기 F6"),
-        _ => ("", ""),
-    };
-    if lang == Lang::Ko {
-        ko
-    } else {
-        en
-    }
-}
-
-pub fn queue_progress(lang: Lang, pending: usize, total: usize) -> String {
-    match lang {
-        Lang::En => format!("Queue · {pending}/{total} remaining"),
-        Lang::Ko => format!("대기열 · {pending}/{total} 남음"),
-    }
-}
-
-pub fn queue_target(lang: Lang, shortcut: &str) -> String {
-    match lang {
-        Lang::En => format!("Focus target · {shortcut}"),
-        Lang::Ko => format!("대상으로 이동 · {shortcut}"),
     }
 }
 

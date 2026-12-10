@@ -651,114 +651,6 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     cv.fill(&card, (250, 248, 244, 255));
     cv.stroke(&card, OUTLINE, 2.5);
 
-    if v.panel.ai_view.is_none() {
-        for (key, x, y, w) in v.panel.queue_buttons() {
-            let label = i18n::queue_button(lang, key, v.panel.queue_open);
-            let label = if key == pl::NavKey::QueueView && !v.panel.queue_open {
-                format!("{} ({})", label, v.panel.queue.entries().len())
-            } else {
-                label.to_owned()
-            };
-            cv.fill(
-                &round_rect(
-                    x + 1.0,
-                    y,
-                    w - 2.0,
-                    if v.panel.queue_open { 20.0 } else { 15.0 },
-                    3.0,
-                ),
-                (229, 239, 251, 255),
-            );
-            let size = if v.panel.queue_open { 1.6 } else { 1.4 };
-            cv.ui_text(
-                &sysfont::truncate_to_width(&label, size, w - 6.0),
-                x + 3.0,
-                y + 2.0,
-                size,
-                TEXT,
-            );
-        }
-        if v.panel.queue_open {
-            let entries = v.panel.queue.entries();
-            let title = i18n::queue_progress(lang, v.panel.queue.pending_count(), entries.len());
-            cv.ui_text_bold(&title, lt.row_x, lt.btn_y, 1.8, TEXT);
-            let shortcut = crate::hotkey::queue_hotkey(v.panel.queue_hotkey).display();
-            let binding = i18n::queue_text(lang, v.panel.queue_shortcut_status());
-            let label = if v.panel.queue.next().is_some() {
-                format!("{shortcut} · {binding}")
-            } else { binding.to_owned() };
-            cv.fill(
-                &round_rect(lt.search_x, lt.search_y, lt.search_w, lt.search_h, 3.0),
-                (229, 239, 251, 255),
-            );
-            cv.ui_text(
-                &sysfont::truncate_to_width(&label, 1.55, lt.search_w - 8.0),
-                lt.search_x + 4.0,
-                lt.search_y + 2.0,
-                1.55,
-                TEXT,
-            );
-            let next = v.panel.queue.next().map(|entry| entry.id);
-            for (row, (index, entry)) in entries
-                .iter()
-                .enumerate()
-                .skip(v.panel.queue_start())
-                .enumerate()
-            {
-                let y = lt.rows_y + row as f32 * 22.0;
-                if y + 22.0 > lt.footer_y - 46.0 {
-                    break;
-                }
-                if index == v.panel.queue_sel.min(entries.len().saturating_sub(1)) {
-                    cv.fill(
-                        &round_rect(lt.row_x, y, lt.row_w, 21.0, 3.0),
-                        (223, 237, 252, 255),
-                    );
-                }
-                let preview = if entry.image.is_some() {
-                    t(lang, Msg::ImageClip)
-                } else {
-                    entry.flattened()
-                };
-                let label = format!(
-                    "{} {}. {}",
-                    if next == Some(entry.id) { "▶" }
-                    else if v.panel.queue.is_completed(entry.id) {
-                        i18n::queue_text(lang, i18n::QueueText::Pasted)
-                    } else { " " },
-                    index + 1,
-                    preview
-                );
-                cv.ui_text(
-                    &sysfont::truncate_to_width(&label, 1.55, lt.row_w - 8.0),
-                    lt.row_x + 4.0,
-                    y + 3.0,
-                    1.55,
-                    if v.panel.queue.is_completed(entry.id) { TEXT_DIM } else { TEXT },
-                );
-            }
-            let rows = ((lt.footer_y - 46.0 - lt.rows_y) / 22.0).max(1.0) as usize;
-            if entries.len() > rows {
-                let track_h = rows as f32 * 22.0 - 4.0;
-                let tx = lt.card_x + lt.card_w - 7.0;
-                cv.fill(&round_rect(tx, lt.rows_y + 2.0, 3.5, track_h, 1.7), fade(OUTLINE, 0.12));
-                let thumb_h = (track_h * rows as f32 / entries.len() as f32).max(16.0);
-                let y = lt.rows_y + 2.0 + (track_h - thumb_h) * v.panel.queue_start() as f32 / (entries.len() - rows) as f32;
-                cv.fill(&round_rect(tx, y, 3.5, thumb_h, 1.7), fade(OUTLINE, 0.5));
-            }
-            if let Some(status) = v.panel.queue_status.or_else(|| v.panel.queue_target_pending.then_some(i18n::QueueText::Target)) {
-                let text = if matches!(status, i18n::QueueText::Target) {
-                    i18n::queue_target(lang, &shortcut)
-                } else {
-                    i18n::queue_text(lang, status).to_owned()
-                };
-                let text = sysfont::truncate_to_width(&text, 1.3, lt.row_w);
-                cv.ui_text(&text, lt.row_x, lt.footer_y + 2.0, 1.3, TEXT_DIM);
-            }
-            return;
-        }
-    }
-
     if let Some(view) = &v.panel.ai_view {
         let title = sysfont::truncate_to_width(&view.title, 1.8, lt.btn_view_x - lt.row_x - 8.0);
         cv.ui_text(&title, lt.row_x + 4.0, lt.btn_y + 2.0, 1.8, TEXT);
@@ -1058,11 +950,6 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
         } else {
             pl::OVF_ZONE + pl::PIN_ZONE + if quick { 16.0 } else { 0.0 }
         };
-        if let Some(pos) = v.panel.queue.entries().iter().position(|entry| entry.id == clip.id) {
-            let order = format!("[{}]", pos+1);
-            cv.ui_text_bold(&order,tx,ry+4.5,BODY_PX,TEXT);
-            tx += sysfont::measure(&order,BODY_PX)+4.0;
-        }
         let tmax = right - cluster - tx - 6.0;
         let image_label = clip.image.as_ref().map(|image| {
             format!(

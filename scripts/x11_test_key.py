@@ -1,6 +1,6 @@
 """Emit a genuine unmodified F-key on a private synthetic Xvfb desktop.
 
-xdotool can select a modified level even when Xvfb repeats F3 at several
+xdotool can select a modified level even when Xvfb repeats function keys at several
 levels. Select only a base-level keysym and assert no command modifiers are
 held. This is test-only output, never a hook or observation of user input.
 """
@@ -23,7 +23,7 @@ def press_function_key(name):
     if not os.environ.get("DISPLAY") or os.environ["DISPLAY"] in (":0", ":0.0"):
         raise RuntimeError("A private Xvfb display is required")
     if name not in {"F2", "F3", "F4", "F5", "F6", "F7"}:
-        raise ValueError("Only the fixture's queue function keys are supported")
+        raise ValueError("Only the fixture's retired-shortcut function keys are supported")
     x = c.CDLL("libX11.so.6")
     xt = c.CDLL("libXtst.so.6")
     x.XOpenDisplay.argtypes = [c.c_char_p]

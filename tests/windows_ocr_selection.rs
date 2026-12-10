@@ -338,7 +338,7 @@ impl Drop for RunnerTerminal {
 
 // Both editors belong to the fixture process. The first open seeds the
 // previous target; the cat's real context-menu command must replace it with B.
-unsafe fn queue_menu_roundtrip(main: HWND) {
+unsafe fn history_menu_roundtrip(main: HWND) {
     unsafe extern "system" fn editor_frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if msg == WM_SETFOCUS {
             let edit = GetDlgItem(hwnd, 1);
@@ -350,7 +350,7 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
         DefWindowProcW(hwnd, msg, wp, lp)
     }
     let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-    let class: Vec<u16> = "ClipCatTestQueueEditor".encode_utf16().chain(Some(0)).collect();
+    let class: Vec<u16> = "ClipCatTestHistoryEditor".encode_utf16().chain(Some(0)).collect();
     let mut wc: WNDCLASSW = std::mem::zeroed();
     wc.hInstance = module;
     wc.lpfnWndProc = Some(editor_frame);
@@ -479,9 +479,6 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
     click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
     visible_panel("middle-click opens embedded panel", true);
     send(main, WM_KEYDOWN, 0x24, 0); // Home selects the synthetic text row
-    send(main, WM_KEYDOWN, 0x72, 0); // F3 adds it to the ordered queue
-    // A held F3 must not toggle the just-added snapshot back out of the queue.
-    send(main, WM_KEYDOWN, 0x72, 1 << 30);
     click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
     visible_panel("middle-click closes embedded panel", false);
     focus("B", frame_b, edit_b);
@@ -497,9 +494,9 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
             && GetForegroundWindow() == main)
             .then_some(())
     });
-    let point = menu_command_point(main, 56, pump);
+    let point = menu_command_point(main, 16, pump);
     click(point, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
-    visible_panel("context-menu command opens queue panel", true);
+    visible_panel("context-menu command opens history panel", true);
     // Post so the editor thread keeps dispatching during checked focus restore.
     PostMessageW(main, WM_KEYDOWN, VK_RETURN as usize, 0);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -509,7 +506,7 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
         let len = GetWindowTextW(edit_b, text.as_mut_ptr(), 32);
         if String::from_utf16_lossy(&text[..len as usize]) == "external fixture" { break; }
         assert!(Instant::now() < deadline,
-            "queue text in editor B: main={main:?}, frame B={frame_b:?}, EDIT B={edit_b:?}, clipboard owner={:?}, foreground={:?}, focus={:?}, main style={:#x}, B text={:?}, A length={}",
+            "history text in editor B: main={main:?}, frame B={frame_b:?}, EDIT B={edit_b:?}, clipboard owner={:?}, foreground={:?}, focus={:?}, main style={:#x}, B text={:?}, A length={}",
             GetClipboardOwner(), GetForegroundWindow(), GetFocus(), GetWindowLongW(main, GWL_EXSTYLE),
             String::from_utf16_lossy(&text[..len as usize]), GetWindowTextLengthW(edit_a));
         thread::sleep(Duration::from_millis(25));
@@ -517,8 +514,8 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
     assert_eq!(GetWindowTextLengthW(edit_a), 0);
     assert_eq!(GetForegroundWindow(), frame_b);
     assert_eq!(GetFocus(), edit_b);
-    // The actual shipping queue writer must preserve every rich format, then
-    // remove them for an explicit combined/plain output into the same editor.
+    // Ordinary history output preserves every rich format, then removes them
+    // for an explicit Ctrl+Enter plain output into the same editor.
     let atom = |name: &str| {
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         RegisterClipboardFormatW(wide.as_ptr())
@@ -526,13 +523,27 @@ unsafe fn queue_menu_roundtrip(main: HWND) {
     assert_eq!(GetClipboardOwner(), main);
     assert_ne!(IsClipboardFormatAvailable(atom("HTML Format")), 0);
     assert_ne!(IsClipboardFormatAvailable(atom("Rich Text Format")), 0);
-    PostMessageW(main, WM_KEYDOWN, 0x75, 0); // F6: explicit plain-text combine.
-    wait("plain combined queue output in editor B", || {
+    click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
+    visible_panel("reopen ordinary history for plain output", true);
+    struct ReleaseControl;
+    impl Drop for ReleaseControl {
+        fn drop(&mut self) {
+            // Balance only this fixture's synthetic modifier, including unwind.
+            unsafe { send_keys(&[(VK_CONTROL, KEYEVENTF_KEYUP)]); }
+        }
+    }
+    let control = ReleaseControl;
+    // Deliver modifiers and Enter through the same ordered input stream so
+    // the application's keyboard queue observes Control on the Enter message.
+    send_keys(&[(VK_CONTROL, 0), (VK_RETURN, 0),
+        (VK_RETURN, KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]);
+    wait("plain history output in editor B", || {
         pump();
         let mut text = [0u16; 80];
         let len = GetWindowTextW(edit_b, text.as_mut_ptr(), text.len() as i32);
         (String::from_utf16_lossy(&text[..len as usize]) == "external fixtureexternal fixture").then_some(())
     });
+    drop(control);
     assert_eq!(GetClipboardOwner(), main);
     assert_eq!(IsClipboardFormatAvailable(atom("HTML Format")), 0);
     assert_eq!(IsClipboardFormatAvailable(atom("Rich Text Format")), 0);
@@ -548,6 +559,10 @@ fn sample_image(timestamp: u64, pinned: bool) -> serde_json::Value {
 }
 
 fn launch(clips: Vec<serde_json::Value>) -> Fixture {
+    launch_with_paste(clips, false)
+}
+
+fn launch_with_paste(clips: Vec<serde_json::Value>, paste_on_select: bool) -> Fixture {
     let dir = std::env::temp_dir().join(format!(
         "clipcat-preview-selection-{}-{}",
         std::process::id(),
@@ -560,7 +575,7 @@ fn launch(clips: Vec<serde_json::Value>) -> Fixture {
     fs::write(dir.join("clips.json"), json!({"clips":clips}).to_string()).unwrap();
     fs::write(
         dir.join("state.json"),
-        json!({"onboarded":true,"auto_update":false,"retention_days":1,"clip_capture":true,"lang":"en"}).to_string(),
+        json!({"onboarded":true,"auto_update":false,"retention_days":1,"clip_capture":true,"lang":"en","paste_on_select":paste_on_select}).to_string(),
     )
     .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_clipcat"))
@@ -725,23 +740,23 @@ fn copying_preview_selection_keeps_image_history_and_suppresses_copy_feedback() 
 }
 
 #[test]
-fn context_menu_queue_returns_to_the_new_external_editor() {
+fn context_menu_history_returns_to_the_new_external_editor() {
     let Some(_desktop) = desktop_session() else {
         return;
     };
     let clip = json!({"id":1,"source":"Synthetic", "text":"external fixture","pinned":false,"ts":clipcat::clipboard::now_ts(),
         "formats":{"html":"<b>external fixture</b>","rtf_b64":clipcat::clipboard::b64_encode(b"{\\rtf1\\ansi external fixture}")}});
-    let mut fixture = launch(vec![clip]);
+    let mut fixture = launch_with_paste(vec![clip], true);
     unsafe {
         let main = main_window(&mut fixture);
-        queue_menu_roundtrip(main);
+        history_menu_roundtrip(main);
         PostMessageW(main, WM_CLOSE, 0, 0);
-        assert!(wait("queue test app exit", || fixture.child.try_wait().unwrap()).success());
+        assert!(wait("history test app exit", || fixture.child.try_wait().unwrap()).success());
     }
 }
 
 #[test]
-fn tray_queue_reveals_the_hidden_companion_and_keeps_history() {
+fn tray_history_reveals_the_hidden_companion_and_keeps_history() {
     let Some(_desktop) = desktop_session() else { return; };
     let mut fixture = launch(vec![json!({"id":1,"text":"retained synthetic history","ts":clipcat::clipboard::now_ts(),"pinned":false})]);
     unsafe {
@@ -749,16 +764,16 @@ fn tray_queue_reveals_the_hidden_companion_and_keeps_history() {
         send(main, WM_APP + 1, 1, WM_LBUTTONUP as LPARAM); // Actual tray notification route.
         wait("cat hidden from tray", || (IsWindowVisible(main) == 0).then_some(()));
         PostMessageW(main, WM_APP + 1, 1, WM_RBUTTONUP as LPARAM);
-        let point = menu_command_point(main, 56, || {});
+        let point = menu_command_point(main, 16, || {});
         click(point, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
-        wait("visible focusable queue after hidden tray action", || {
+        wait("visible focusable history after hidden tray action", || {
             (IsWindowVisible(main) != 0 && GetWindowLongW(main, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0).then_some(())
         });
         send(main, WM_QUERYENDSESSION, 0, 0);
         let data: serde_json::Value = serde_json::from_slice(&fs::read(fixture.dir.join("clips.json")).unwrap()).unwrap();
         assert_eq!(data["clips"][0]["text"], "retained synthetic history");
         PostMessageW(main, WM_CLOSE, 0, 0);
-        assert!(wait("hidden queue fixture exit", || fixture.child.try_wait().unwrap()).success());
+        assert!(wait("hidden history fixture exit", || fixture.child.try_wait().unwrap()).success());
     }
 }
 

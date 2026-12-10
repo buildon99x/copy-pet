@@ -82,13 +82,10 @@ def main():
                     subprocess.run(["xdotool", "key", "--clearmodifiers", chord], check=True, timeout=5)
                 time.sleep(0.25)
 
-            # F3 adds snapshots in visible newest-first order; F2 shows the queue.
-            key("F3")
-            key("Down")
-            key("F3")
-            key("F2")
-            subprocess.run(["import", "-window", window, str(output / "native-queue-ko.png")],
-                           check=True, timeout=10)
+            # Retired shortcuts must leave ordinary history available.
+            for retired in ("F2", "F3", "F4", "F5", "F6", "F7"):
+                key(retired)
+            key("ctrl+0")  # Direct history copy, newest matching entry.
             target_file = output / "paste-target.json"
             target_code = r'''
 import json, sys, tkinter as tk
@@ -155,7 +152,7 @@ root.mainloop()
                         if actual == expected:
                             return
                     time.sleep(0.1)
-                raise RuntimeError(f"Native queue paste mismatch: expected {expected!r}, got {actual!r}")
+                raise RuntimeError(f"Native history paste mismatch: expected {expected!r}, got {actual!r}")
 
             def focus_target():
                 focus(target_windows[0])
@@ -176,7 +173,8 @@ root.mainloop()
             result["target_normal_paste_verified"] = True
 
             # PointerRoot over empty desktop is not an external input target.
-            # The following real shortcut must leave the first queue item ready.
+            # Copying an ordinary history row with no external target must not paste
+            # into the previous editable control.
             subprocess.run(["xdotool", "mousemove", "1", "1"], check=True, timeout=5)
             x11 = ctypes.CDLL("libX11.so.6")
             x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -193,37 +191,33 @@ root.mainloop()
             finally:
                 x11.XCloseDisplay(display)
             time.sleep(0.3)
-            key("ctrl+alt+j")
+            key("ctrl+alt+9")
+            key("ctrl+0")
             expect_text("")
 
+            # Paste each directly selected history row through the ordinary
+            # clipboard consumer, with exact output assertions and no retry.
             focus_target()
-            subprocess.run(["xset", "r", "on"], check=True, timeout=5)
-            subprocess.run(["xset", "r", "rate", "200", "30"], check=True, timeout=5)
-            subprocess.run(["xdotool", "keydown", "ctrl+alt+j"], check=True, timeout=5)
-            time.sleep(0.95)
-            subprocess.run(["xdotool", "keyup", "ctrl+alt+j"], check=True, timeout=5)
+            key("ctrl+v")
             expect_text(tokens[2])
-            key("ctrl+alt+j")
-            expect_text(tokens[2] + tokens[1])
             focus(window)
-            key("F5")
+            key("ctrl+alt+9")
+            key("ctrl+1")
             focus_target()
-            key("ctrl+alt+j")
-            replay = tokens[2] + tokens[1] + tokens[1]
-            expect_text(replay)
-            focus(window)
-            key("F6")
-            focus_target()
-            key("ctrl+alt+j")
-            combined = replay + tokens[2] + "\n" + tokens[1]
-            expect_text(combined)
+            key("ctrl+v")
+            pasted = tokens[2] + tokens[1]
+            expect_text(pasted)
+            # Recopying from history must not create another captured row.
+            time.sleep(0.5)
+            retained = json.loads((profile / "clips.json").read_text()).get("clips", [])
+            if len(retained) != len(tokens) or {c["text"] for c in retained} != set(tokens):
+                raise RuntimeError(f"History output was recaptured: {retained!r}")
             subprocess.run(["import", "-window", target_windows[0], str(output / "native-paste-target.png")],
                            check=True, timeout=10)
             result.update(app_survived=True, captured_synthetic_clips=len(tokens),
                           panel_expanded=True, search_gestures_sent=True,
-                          queue_next_order_verified=True, queue_replay_verified=True,
-                          queue_combine_verified=True, queue_no_target_retains_item=True,
-                          queue_held_chord_single_item=True, pasted_synthetic_text=combined,
+                          history_order_verified=True, history_no_target_does_not_paste=True,
+                          self_copy_suppression_verified=True, pasted_synthetic_text=pasted,
                           captured_sources=sorted({c.get("source") or "unknown" for c in saved}),
                           window_geometry=dimensions, screenshot="native-panel-ko.png")
         finally:
@@ -233,7 +227,7 @@ root.mainloop()
                     result["target_diagnostic"] = json.loads(target_state.read_text())
             if window is not None and child.poll() is None:
                 try:
-                    subprocess.run(["import", "-window", window, str(output / "native-queue-final.png")],
+                    subprocess.run(["import", "-window", window, str(output / "native-history-final.png")],
                                    stdout=subprocess.DEVNULL, stderr=log, timeout=10)
                 except (OSError, subprocess.TimeoutExpired) as error:
                     result["final_screenshot_error"] = str(error)

@@ -277,3 +277,22 @@ pub(super) fn write_window_text(
     // SAFETY: window owns this non-null HWND for the duration of the write.
     unsafe { write_text(handle.hwnd.get() as _, text, formats) }
 }
+
+/// Preserve suppression for a partially published image; only a completely
+/// failed write has no receipt. Ordinary history output retains its existing
+/// best-effort acknowledgement policy.
+#[cfg(not(feature = "portable"))]
+pub(super) fn image_write_completeness(dib: bool, png: bool) -> Option<bool> {
+    (dib || png).then_some(dib && png)
+}
+
+#[cfg(all(test, not(feature = "portable")))]
+mod image_output_tests {
+    #[test]
+    fn partial_image_write_keeps_a_suppression_receipt() {
+        for (dib, png, expected) in [(false, false, None), (true, false, Some(false)),
+            (false, true, Some(false)), (true, true, Some(true))] {
+            assert_eq!(super::image_write_completeness(dib, png), expected);
+        }
+    }
+}

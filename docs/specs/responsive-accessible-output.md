@@ -1,10 +1,10 @@
 # Responsive output and accessible companion
 
-Date: 2026-12-06
+Updated 2026-12-11
 
-Large Windows image selection must return to the message loop before PNG decoding or DIB conversion. A worker holds at most one active and one replaceable pending image. Completion revalidates the capture epoch, clipboard generation, retained clip or queue ticket, and immutable paste target before writing. Cancellation never advances the queue. No worker joins block the UI thread.
+Large Windows image selection must return to the message loop before PNG decoding or DIB conversion. A worker holds at most one active and one replaceable pending image. Completion revalidates the capture epoch, clipboard generation, retained clip identity, and original paste target before writing. A newer clipboard generation cancels the pending write. No worker joins block the UI thread.
 
-The painted companion, gallery, clipboard history, tags and queue expose localized roles, names, bounds, focus, selection, editable values and explicit actions through the operating system accessibility API. Only visible controls participate. Node identities remain stable across filtering and reorder; stale requests are rejected. Clipboard previews are bounded and never announced as a live stream. Search and tags support Unicode selection and editing. Ordinary shortcut behavior remains available.
+The painted companion, gallery, clipboard history and tags expose localized roles, names, bounds, focus, selection, editable values and explicit actions through the operating system accessibility API. Only visible controls participate. Node identities remain stable across filtering and reorder; stale requests are rejected. Clipboard previews are bounded and never announced as a live stream. Search and tags support Unicode selection and editing. Ordinary shortcut behavior remains available.
 
 Ordinary search select-all does not require control-navigation mode or change Tab filtering. Selection and caret feedback use the same clipped text viewport as the renderer, keep the active caret visible in long queries, and preserve the magnifier and source chip. A single field-local raster is cached independently of semantic publication; caret blinking does not rebuild it.
 

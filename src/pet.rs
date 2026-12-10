@@ -31,7 +31,6 @@ pub const SCALES: [f32; 3] = [0.78, 1.0, 1.3];
 pub struct ClipPick {
     pub text: String,
     pub paste: bool,
-    pub queued: bool,
     pub formats: Option<RichFormats>,
     pub plain_only: bool,
     pub image: Option<ClipImage>,
@@ -42,14 +41,8 @@ pub struct ClipPick {
 #[cfg(any(test, all(windows, not(feature = "portable"))))]
 impl ClipPick {
     pub(crate) fn recognized_text(text: &str) -> Self {
-        Self { text: text.to_owned(), paste: false, queued: false, plain_only: true, formats: None, image: None, origin: None }
+        Self { text: text.to_owned(), paste: false, plain_only: true, formats: None, image: None, origin: None }
     }
-}
-
-struct QueueTicket {
-    ids: Vec<u64>,
-    revision: u64,
-    advance: bool,
 }
 
 /// At most this many fish queue up during copy bursts.
@@ -110,7 +103,7 @@ pub struct Pet {
     /// Compact gallery pixels only; moved into the picker while it is open.
     picker_assets: Option<crate::cat_picker::PickerAssets>,
     pub clips: ClipStore,
-    queue_ticket: Option<QueueTicket>,
+
     pub workbench: crate::ai_workbench::Workbench,
     pub panel: Panel,
     pub dirty: bool,
@@ -174,13 +167,13 @@ impl Pet {
         let mut panel = Panel::with_geometry(st.panel_w, st.panel_h, (st.panel_off_x, st.panel_off_y));
         panel.cat_scale = SCALES[st.scale_idx.min(2)];
         panel.view = st.panel_view.min(1);
-        panel.queue_hotkey = st.queue_hotkey.min(crate::hotkey::QUEUE_KEYS.len() as u8-1);
+
         let kind = crate::cat::CatKind::from_id(&st.cat_kind);
         let cat_art = crate::hunter_art::CatArt::load(kind).expect("bundled cat atlas");
         let mut clips = ClipStore::load();
         Self::expire_history(&mut clips, st.retention_days);
         Pet {
-            queue_ticket: None,
+
             #[cfg(any(not(windows), feature = "portable"))]
             source_policy: crate::capture_policy::SourcePolicy::new(&st.excluded_sources),
             capture_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::from(!st.clip_capture))),
@@ -799,19 +792,12 @@ impl Pet {
         match command {
             A::Focus => {},
             A::PetCat => self.pet(),
-            A::ScrollTo { queue, position } => {
+            A::ScrollTo { position } => {
                 let l = self.panel.active_layout();
-                if queue {
-                    let rows = ((l.footer_y - 46.0 - l.rows_y) / 22.0).max(1.0) as usize;
-                    let count = self.panel.queue.entries().len();
-                    let start = position.min(count.saturating_sub(rows));
-                    self.panel.queue_sel = start.saturating_add(rows.saturating_sub(1)).min(count.saturating_sub(1));
-                } else {
-                    let count = self.panel.visible(&self.clips).len();
-                    self.panel.scroll = position.min(count.saturating_sub(l.rows));
-                    self.panel.sel = self.panel.sel.clamp(self.panel.scroll, self.panel.scroll.saturating_add(l.rows.saturating_sub(1))).min(count.saturating_sub(1));
-                    self.panel.expanded = None;
-                }
+                let count = self.panel.visible(&self.clips).len();
+                self.panel.scroll = position.min(count.saturating_sub(l.rows));
+                self.panel.sel = self.panel.sel.clamp(self.panel.scroll, self.panel.scroll.saturating_add(l.rows.saturating_sub(1))).min(count.saturating_sub(1));
+                self.panel.expanded = None;
             },
             A::OpenGallery => self.open_cat_picker(),
             A::OpenHistory => self.open_panel(),
@@ -836,9 +822,6 @@ impl Pet {
                 return self.run_action(action);
             },
             A::SelectClip(id) => self.panel.focus_id(&self.clips, id),
-            A::SelectQueue(id) => {
-                if let Some(index) = self.panel.queue.entries().iter().position(|entry| entry.id == id) { self.panel.queue_sel = index; }
-            },
             A::Copy(id) => return self.run_action(PanelAction::Copy(id)),
             A::PasteText(id) => return self.run_action(PanelAction::PasteText(id)),
             A::TogglePin(id) => return self.run_action(PanelAction::TogglePin(id)),
@@ -851,10 +834,6 @@ impl Pet {
                     self.panel.tag_select_all = false;
                     self.panel.expanded = None;
                 }
-            },
-            A::ToggleQueue(id) => {
-                self.panel.focus_id(&self.clips, id);
-                if self.panel.selected_id(&self.clips) == Some(id) { return self.panel_nav(NavKey::QueueAdd); }
             },
             A::BeginSearch => { self.panel.tag_edit = None; self.panel.expanded = None; },
             A::SetSearch(value) => {
@@ -894,7 +873,7 @@ impl Pet {
                         text: clip.text.clone(),
                         paste: self.st.paste_on_select || self.flyout,
                         formats: clip.formats.clone(),
-                        queued: false,
+
                         plain_only: false,
                         image: clip.image.clone(),
                         origin: Some((clip.id, clip.image_generation)),
@@ -919,7 +898,7 @@ impl Pet {
                         text: clip.text.clone(),
                         paste: true,
                         formats: None,
-                        queued: false,
+
                         plain_only: true,
                         image: None,
                         origin: Some((clip.id, clip.image_generation)),
@@ -940,15 +919,13 @@ impl Pet {
                 }
             }
             PanelAction::TogglePin(id) => {
-                if let Some(pinned) = self.clips.toggle_pin(id) {
-                    self.panel.queue.update_pin(id, pinned);
-                }
+                self.clips.toggle_pin(id);
                 // pinning re-orders the list; keep the selection on the clip
                 self.panel.focus_id(&self.clips, id);
             }
             PanelAction::Delete(id) => {
                 self.capture_boundary.advance(&self.capture_epoch, 2);
-                self.panel.queue.retain(|clip| clip.id != id);
+
                 if self.clips.delete(id) {
                     self.panel.refresh(&self.clips);
                     self.toast_msg(Msg::ToastDeleted, 2.2);
@@ -959,7 +936,7 @@ impl Pet {
             }
             PanelAction::Clear => {
                 self.capture_boundary.advance(&self.capture_epoch, 2);
-                self.panel.queue.retain(|clip| clip.pinned);
+
                 let n = self.clips.clear_unpinned();
                 if n > 0 {
                     self.panel.refresh(&self.clips);
@@ -976,7 +953,7 @@ impl Pet {
                 self.capture_boundary.advance(&self.capture_epoch, 1);
                 self.st.clip_capture = !self.st.clip_capture;
                 if !self.st.clip_capture {
-                    self.panel.queue.clear();
+
                     self.affection = None;
                     self.affection_pending = false;
                     self.cat_press = None;
@@ -1072,19 +1049,6 @@ impl Pet {
             return None;
         }
         let lt = self.panel.active_layout();
-        if !self.workbench.open {
-            if let Some(button) = self.panel.queue_button_at(cx, cy) {
-                return self.queue_action(button);
-            }
-            if self.panel.queue_open {
-                if cy >= lt.rows_y && cy < lt.footer_y - 46.0 {
-                    let start = self.panel.queue_start();
-                    let index = start + ((cy - lt.rows_y) / 22.0) as usize;
-                    if index < self.panel.queue.entries().len() { self.panel.queue_sel = index; }
-                }
-                return None;
-            }
-        }
         if self.workbench.open {
             if self.panel.workbench_footer_hit(cx, cy, self.lang()) {
                 self.workbench.nav(NavKey::Esc, self.lang(), lt.rows);
@@ -1100,7 +1064,7 @@ impl Pet {
                     text,
                     paste: false,
                     formats: None,
-                    queued: false,
+
                     plain_only: true,
                     image: None,
                     origin: None,
@@ -1124,11 +1088,6 @@ impl Pet {
     }
     /// Mouse wheel over the panel (positive rows = scroll down).
     pub fn panel_wheel(&mut self, rows: i32) {
-        if self.panel.queue_open {
-            self.panel.queue_sel = self.panel.queue_sel.saturating_add_signed(rows as isize)
-                .min(self.panel.queue.entries().len().saturating_sub(1));
-            return;
-        }
         if self.cat_picker.is_some() { return; }
         if self.workbench.open {
             self.workbench
@@ -1145,7 +1104,6 @@ impl Pet {
             if ('1'..='4').contains(&c) { picker.preview_mode(c as u8-b'1'); self.last_visual=None; }
             return;
         }
-        if self.panel.queue_open { return; }
         if self.workbench.open {
             self.workbench.input(c);
             self.sync_workbench();
@@ -1166,9 +1124,6 @@ impl Pet {
             self.last_visual=None;
             return None;
         }
-        if self.panel.queue_open || matches!(key, NavKey::QueueView | NavKey::QueueAdd) {
-            return self.queue_action(key);
-        }
         if key == NavKey::Workbench {
             if self.workbench.open {
                 self.workbench.toggle();
@@ -1187,7 +1142,7 @@ impl Pet {
                 text,
                 paste: false,
                 formats: None,
-                queued: false,
+
                 plain_only: true,
                 image: None,
                 origin: None,
@@ -1233,7 +1188,7 @@ impl Pet {
 
     /// Explicit clipboard input belongs only to a visible text editor.
     pub fn panel_editor_accepts_paste(&self) -> bool {
-        self.panel.open && self.cat_picker.is_none() && !self.panel.queue_open
+        self.panel.open && self.cat_picker.is_none()
             && (!self.workbench.open || self.workbench_editing())
     }
 
@@ -1250,175 +1205,6 @@ impl Pet {
 
     // ---- per-frame update --------------------------------------------------
 
-    pub fn next_queue_pick(&mut self) -> Option<ClipPick> {
-        self.expire_queue();
-        if self.queue_ticket.is_some() {
-            return None;
-        }
-        let entry = self.panel.queue.next()?;
-        self.queue_ticket = Some(QueueTicket {
-            ids: vec![entry.id],
-            advance: true,
-            revision: self.panel.queue.revision(),
-        });
-        Some(Self::queue_pick(entry))
-    }
-
-    fn queue_pick(entry: &crate::clipboard::Clip) -> ClipPick {
-        ClipPick {
-            text: entry.text.clone(),
-            paste: true,
-            formats: entry.formats.clone(),
-            queued: true,
-            plain_only: false,
-            image: entry.image.clone(),
-            origin: Some((entry.id, entry.image_generation)),
-        }
-    }
-
-    pub fn finish_queue_pick(&mut self, success: bool) {
-        if let Some(ticket) = self.queue_ticket.take() {
-            if ticket.advance && ticket.revision == self.panel.queue.revision() {
-                self.panel.queue.acknowledge(ticket.ids[0], success);
-            }
-            if success {
-                self.panel.queue_status = None;
-            } else {
-                self.queue_message(i18n::QueueText::Failed);
-            }
-        }
-    }
-
-    #[cfg(any(not(target_os = "macos"), test))]
-    pub fn staged_queue_pick(&mut self, plain: bool) -> Option<ClipPick> {
-        if !self.queue_output_valid() {
-            self.finish_queue_pick(false);
-            return None;
-        }
-        let ticket = self.queue_ticket.as_ref()?;
-        let mut clips = ticket.ids.iter().filter_map(|id| {
-            self.panel
-                .queue
-                .entries()
-                .iter()
-                .find(|entry| entry.id == *id)
-        });
-        if plain {
-            let text = clips
-                .map(|entry| entry.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Some(ClipPick {
-                text,
-                paste: true,
-                queued: true,
-                formats: None,
-                image: None,
-                plain_only: true,
-                origin: None,
-            })
-        } else {
-            clips.next().map(Self::queue_pick)
-        }
-    }
-
-    pub fn queue_output_valid(&mut self) -> bool {
-        self.expire_queue();
-        self.queue_ticket
-            .as_ref()
-            .is_some_and(|ticket| ticket.revision == self.panel.queue.revision())
-    }
-
-    pub fn queue_shortcut_failed(&mut self) {
-        self.panel.queue_conflict = true;
-        self.queue_message(i18n::QueueText::ShortcutFailed);
-    }
-
-    pub(crate) fn queue_message(&mut self, msg: i18n::QueueText) {
-        self.panel.queue_status = Some(msg);
-        self.set_toast(i18n::queue_text(self.lang(), msg).to_owned(), 2.5);
-    }
-
-    fn queue_action(&mut self, key: NavKey) -> Option<ClipPick> {
-        use NavKey::*;
-        self.expire_queue();
-        if self.queue_ticket.is_none() { self.panel.queue_status = None; }
-        let queue = &mut self.panel.queue;
-        let count = queue.entries().len();
-        let index = self.panel.queue_sel.min(count.saturating_sub(1));
-        let id = queue.entries().get(index).map(|entry| entry.id);
-        match key {
-            QueueView | Esc => self.panel.queue_open = !self.panel.queue_open,
-            QueueAdd if !self.panel.queue_open => {
-                let id = self.panel.selected_id(&self.clips)?;
-                Self::expire_history(&mut self.clips, self.st.retention_days);
-                let clip = self.clips.get(id)?;
-                if !self.st.excludes(clip.source.as_deref().unwrap_or("")) && self.st.clip_capture {
-                    if !self.panel.queue.toggle(clip) {
-                        self.queue_message(i18n::QueueText::Full);
-                    }
-                } else {
-                    self.queue_message(i18n::QueueText::Excluded);
-                }
-            }
-            Up => self.panel.queue_sel = index.saturating_sub(1),
-            Down => self.panel.queue_sel = (index + 1).min(count.saturating_sub(1)),
-            PageUp => self.panel.queue_sel = index.saturating_sub(self.panel.active_layout().rows.max(1)),
-            PageDown => self.panel.queue_sel = index.saturating_add(self.panel.active_layout().rows.max(1)).min(count.saturating_sub(1)),
-            Left | Right => {
-                if let Some(id) = id {
-                    let delta = if key == Left { -1 } else { 1 };
-                    queue.shift(id, delta);
-                    self.panel.queue_sel = index.saturating_add_signed(delta).min(count - 1);
-                }
-            }
-            Delete => {
-                if let Some(id) = id {
-                    queue.retain(|entry| entry.id != id);
-                }
-            }
-            QueueReset => queue.clear(),
-            QueueShortcut => {
-                self.panel.queue_hotkey =
-                    (self.panel.queue_hotkey + 1) % crate::hotkey::QUEUE_KEYS.len() as u8;
-                self.st.queue_hotkey = self.panel.queue_hotkey;
-                self.dirty = true;
-            }
-            Enter => return self.next_queue_pick(),
-            QueueReplay if self.queue_ticket.is_none() => {
-                let entry = queue.previous()?;
-                self.queue_ticket = Some(QueueTicket {
-                    ids: vec![entry.id],
-                    advance: false,
-                    revision: queue.revision(),
-                });
-                return Some(Self::queue_pick(entry));
-            }
-            QueueCombine if self.queue_ticket.is_none() => {
-                if let Some(text) = queue.combined() {
-                    self.queue_ticket = Some(QueueTicket {
-                        ids: queue.entries().iter().map(|entry| entry.id).collect(),
-                        advance: false,
-                        revision: queue.revision(),
-                    });
-                    return Some(ClipPick {
-                        text,
-                        paste: true,
-                        formats: None,
-                        queued: true,
-                        plain_only: true,
-                        image: None,
-                        origin: None,
-                    });
-                }
-                self.queue_message(i18n::QueueText::TextOnly);
-            }
-            _ => {}
-        }
-        self.last_visual = None;
-        None
-    }
-
     #[cfg(any(test, all(windows, not(feature = "portable"))))]
     pub(crate) fn ocr_request_current(&self, id: u64, generation: u64, epoch: u64, image: &ClipImage) -> bool {
         self.capture_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
@@ -1430,7 +1216,7 @@ impl Pet {
     #[cfg(any(test, all(windows, not(feature = "portable"))))]
     pub(crate) fn restore_image_preview(&mut self, id: u64, generation: u64, flyout: bool) -> bool {
         let active = if flyout { self.flyout_open() } else { self.embedded_panel_open() };
-        if !active || self.panel.queue_open || self.workbench.open || self.cat_picker.is_some()
+        if !active || self.workbench.open || self.cat_picker.is_some()
             || self.retained_ocr_text(id, generation, crate::clipboard::now_ts()).is_none()
         { return false; }
         self.panel.focus_id(&self.clips, id);
@@ -1456,16 +1242,6 @@ impl Pet {
             && self.retained_at(clip, crate::clipboard::now_ts())
     }
 
-    fn expire_queue(&mut self) {
-        if self.st.retention_days > 0 {
-            let cutoff = crate::clipboard::now_ts()
-                .saturating_sub(u64::from(self.st.retention_days) * 86_400);
-            self.panel
-                .queue
-                .retain(|clip| clip.pinned || clip.ts >= cutoff);
-        }
-    }
-
     fn expire_history(clips: &mut ClipStore, days: u16) {
         Self::expire_history_at(clips, days, crate::clipboard::now_ts());
     }
@@ -1483,7 +1259,7 @@ impl Pet {
     pub fn advance(&mut self) -> bool {
         if self.last_expiration.elapsed().as_secs() >= 60 {
             self.last_expiration = Instant::now();
-            self.expire_queue();
+
             Self::expire_history(&mut self.clips, self.st.retention_days);
         }
         let now = Instant::now();
@@ -1637,7 +1413,7 @@ impl Pet {
             let p = &self.panel;
             (&p.query, &p.source, &p.tag_edit, p.scroll, p.sel, p.clear_armed,
                 p.expanded, p.view, p.ai_adding, self.clips.version()).hash(&mut h);
-            (p.queue_open,p.queue_sel,p.queue.revision(),p.queue.next().map(|entry| entry.id)).hash(&mut h);
+
             #[cfg(all(windows, not(feature = "portable")))]
             p.ocr_status.hash(&mut h);
             p.tag_select_all.hash(&mut h);
@@ -1935,7 +1711,7 @@ impl Pet {
             MenuAction::ToggleCapture,
             !self.st.clip_capture, // checked == capture is paused
         ));
-        m.push(MenuItem::leaf(i18n::queue_button(lang, NavKey::QueueView, false), MenuAction::OpenQueue, self.panel.queue_open && self.panel.open));
+
         let sources = self.privacy_sources().into_iter().map(|name| {
             let checked = self.st.excludes(&name);
             MenuItem::leaf_enabled(name.clone(), MenuAction::ToggleExcludedSource(name), checked,
@@ -2033,7 +1809,7 @@ impl Pet {
                         self.capture_boundary.advance(&self.capture_epoch, 2);
                     }
                     self.st.retention_days = days;
-                    self.expire_queue();
+
                     Self::expire_history(&mut self.clips, days);
                     self.dirty = true;
                     self.set_toast(format!("{} · {}", i18n::retention_title(self.lang()), i18n::retention_label(self.lang(), days)), 2.0);
@@ -2044,7 +1820,7 @@ impl Pet {
                     self.st.excluded_sources.retain(|s| !crate::clipboard::eq_ci(s, &name));
                 } else if !name.is_empty() && name.len() <= 1024 && self.st.excluded_sources.len() < 128 {
                     self.st.excluded_sources.push(name.clone());
-                    self.panel.queue.retain(|clip| !clip.source.as_deref().is_some_and(|s| crate::clipboard::eq_ci(s, &name)));
+
                 } else {
                     return MenuOutcome::Handled;
                 }
@@ -2055,7 +1831,6 @@ impl Pet {
                 self.capture_boundary.advance(&self.capture_epoch, 2);
                 self.set_toast(i18n::source_status(self.lang(), &name, self.st.excludes(&name)), 2.0);
             }
-            MenuAction::OpenQueue => { self.show_window(); self.open_panel(); self.panel.queue_open = true; }
             MenuAction::TogglePanel => self.toggle_panel(),
             MenuAction::ToggleCapture => {
                 self.run_action(PanelAction::ToggleCapture);

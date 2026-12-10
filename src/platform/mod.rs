@@ -66,7 +66,7 @@ mod mac_paste;
 
 #[cfg(windows)]
 mod win_privacy;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "portable")))]
 mod win_focus;
 
 #[cfg(target_os = "linux")]

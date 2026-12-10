@@ -280,9 +280,6 @@ struct PortableApp {
     clip_rx: Receiver<ClipCapture>,
     suppress: Suppress,
     hotkey: RegisteredHotkey,
-    queue_active: Option<u8>,
-    #[cfg(not(target_os = "macos"))]
-    staged_plain: Option<bool>,
     hotkey_label: String,
     #[cfg(not(target_os = "macos"))]
     privacy_source: Option<String>,
@@ -313,7 +310,7 @@ struct PortableApp {
     #[cfg(target_os = "macos")]
     last_external_pid: Option<i32>,
     #[cfg(target_os = "macos")]
-    pending_paste: Option<(i32, Instant, Instant, bool, isize)>,
+    pending_paste: Option<(i32, Instant, Instant, isize)>,
 }
 
 /// The flyout panel's dedicated winit window + transparent presenter (macOS).
@@ -471,7 +468,6 @@ impl PortableApp {
                 command,
                 AccessibilityCommand::Focus
                     | AccessibilityCommand::SelectClip(_)
-                    | AccessibilityCommand::SelectQueue(_)
                     | AccessibilityCommand::BeginSearch
                     | AccessibilityCommand::BeginTags(_)
             ) {
@@ -495,7 +491,6 @@ impl PortableApp {
                 command,
                 AccessibilityCommand::Focus
                     | AccessibilityCommand::SelectClip(_)
-                    | AccessibilityCommand::SelectQueue(_)
                     | AccessibilityCommand::BeginSearch
                     | AccessibilityCommand::BeginTags(_)
             ) {
@@ -542,9 +537,6 @@ impl PortableApp {
             suppress,
             hotkey,
             hotkey_label,
-            queue_active: None,
-            #[cfg(not(target_os = "macos"))]
-            staged_plain: None,
             cursor: PhysicalPosition::new(0.0, 0.0),
             mouse_down: false,
             dragging: false,
@@ -739,62 +731,13 @@ impl PortableApp {
     /// macOS paste after the original app regains focus on the main run loop.
     fn set_clipboard(&mut self, pick: ClipPick) {
         #[cfg(target_os = "macos")]
-        if self.pending_paste.take().is_some_and(|p| p.3) {
-            self.pet.finish_queue_pick(false);
-        }
-        let queued = pick.queued;
-        if queued && pick.image.is_some() {
-            self.pet.finish_queue_pick(false);
-            self.pet.queue_message(crate::i18n::QueueText::ImageUnsupported);
-            return;
-        }
-        if queued && !self.pet.queue_output_valid() {
-            self.pet.finish_queue_pick(false);
-            return;
-        }
-        #[cfg(not(target_os = "macos"))]
-        if queued && self.window.as_ref().is_some_and(|w| w.has_focus()) {
-            self.staged_plain = Some(pick.plain_only);
-            self.pet.panel.queue_target_pending = true;
-            self.pet.queue_message(crate::i18n::QueueText::Target);
-            return;
-        }
-        let sent = self.write_and_paste(pick);
-        if queued {
-            #[cfg(not(target_os = "macos"))]
-            finish_queue_attempt(&mut self.pet, &mut self.staged_plain, sent);
-            #[cfg(target_os = "macos")]
-            if !sent { self.pet.finish_queue_pick(false); }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn external_target(&self) -> Option<u32> {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let window = self.window.as_ref()?.window_handle().ok()?;
-        let own = match window.as_raw() {
-            RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
-            RawWindowHandle::Xcb(handle) => handle.window.get(),
-            _ => return None,
-        };
-        super::linux_clipboard::external_focus(own)
-    }
-
-    #[cfg(windows)]
-    fn external_target(&self) -> Option<super::win_focus::PasteTarget> {
-        super::win_focus::PasteTarget::external()
+        { self.pending_paste = None; }
+        self.write_and_paste(pick);
     }
 
     fn write_and_paste(&mut self, pick: ClipPick) -> bool {
         #[cfg(any(target_os = "macos", windows))]
         let written_generation;
-        #[cfg(target_os = "linux")]
-        let written_selection;
-        #[cfg(not(target_os = "macos"))]
-        let destination = if pick.queued {
-            let Some(target) = self.external_target() else { return false; };
-            Some(target)
-        } else { None };
         if pick.image.is_some() {
             return false;
         } // Image clipboard is Windows-native only.
@@ -808,15 +751,13 @@ impl PortableApp {
                 } else {
                     pick.formats.as_ref()
                 };
-                let Some((generation, complete)) = super::mac_clipboard::write(&pick.text, formats)
+                let Some((generation, _complete)) = super::mac_clipboard::write(&pick.text, formats)
                 else {
                     return false;
                 };
                 written_generation = generation;
                 *marker = Some(generation);
-                if pick.queued && !complete {
-                    return false;
-                }
+
             }
             #[cfg(windows)]
             {
@@ -827,7 +768,7 @@ impl PortableApp {
                 };
                 let Some(generation) = self.window.as_ref()
                     .and_then(|w| super::win_privacy::write_window_text(w, &pick.text, formats))
-                    .and_then(|write| write.acknowledge(&mut marker, pick.queued))
+                    .and_then(|write| write.acknowledge(&mut marker, false))
                 else {
                     return false;
                 };
@@ -835,12 +776,7 @@ impl PortableApp {
             }
             #[cfg(target_os = "linux")]
             {
-                if pick.queued
-                    && !pick.plain_only
-                    && pick.formats.as_ref().is_some_and(|f| !f.is_empty())
-                {
-                    return false;
-                }
+
                 let Ok(mut clipboard) = arboard::Clipboard::new() else {
                     return false;
                 };
@@ -850,7 +786,6 @@ impl PortableApp {
                 let probe = super::linux_clipboard::SourceProbe::open();
                 let owner = probe.as_ref().and_then(|p| p.own_selection());
                 *marker = owner.map(|id| id as isize);
-                written_selection = (probe, owner);
             }
         }
         if pick.paste {
@@ -874,7 +809,6 @@ impl PortableApp {
                             pid,
                             now + Duration::from_millis(100),
                             now + Duration::from_secs(1),
-                            pick.queued,
                             written_generation,
                         ));
                         return true;
@@ -883,16 +817,12 @@ impl PortableApp {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let ready = !pick.queued || destination == self.external_target();
                 #[cfg(windows)]
-                let ready = ready && written_generation == super::win_privacy::generation();
+                let ready = written_generation == super::win_privacy::generation();
                 #[cfg(windows)]
                 let sent = ready && paste_synthesize();
                 #[cfg(target_os = "linux")]
-                let sent = ready && if pick.queued {
-                    let (probe, owner) = written_selection;
-                    probe.is_some_and(|p| p.dispatch_if_owner(owner, paste_synthesize))
-                } else { paste_synthesize() };
+                let sent = paste_synthesize();
                 return sent;
             }
         }
@@ -1101,7 +1031,7 @@ impl PortableApp {
         if let Some(pid) = super::mac_paste::frontmost_pid() {
             if pid != std::process::id() as i32 { self.paste_target = Some(pid); }
         }
-        if self.pending_paste.take().is_some_and(|p| p.3) { self.pet.finish_queue_pick(false); }
+        { self.pending_paste = None; }
         self.pet.open_flyout();
         let (fw, fh) = self.pet.flyout_size();
         let (fw, fh) = (fw as u32, fh as u32);
@@ -1408,22 +1338,9 @@ impl PortableApp {
 }
 
 impl ApplicationHandler<HotkeyEvent> for PortableApp {
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HotkeyEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: HotkeyEvent) {
         self.update_accessibility();
-        if matches!(event, HotkeyEvent::QueueNext) {
-            #[cfg(target_os = "macos")]
-            {
-                let Some(pid) = super::mac_paste::frontmost_pid().filter(|id| *id != std::process::id() as i32) else { return; };
-                self.paste_target = Some(pid);
-            }
-            if self.window.as_ref().is_some_and(|w| w.has_focus()) { return; }
-            #[cfg(not(target_os = "macos"))]
-            let pick = destination_queue_pick(&mut self.pet, &mut self.staged_plain);
-            #[cfg(target_os = "macos")]
-            let pick = self.pet.next_queue_pick();
-            if let Some(pick) = pick { self.set_clipboard(pick); }
-            return;
-        }
+
         #[cfg(target_os = "macos")]
         self.open_flyout(event_loop);
         #[cfg(not(target_os = "macos"))]
@@ -1732,33 +1649,11 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         }
         let now = Instant::now();
         #[cfg(target_os = "macos")]
-        if let Some((pid, due, deadline, queued, generation)) = self.pending_paste {
-            if now >= deadline || (queued && (!self.pet.queue_output_valid() || generation != super::mac_clipboard::generation())) {
-                self.pending_paste = None;
-                if queued { self.pet.finish_queue_pick(false); }
-            }
+        if let Some((pid, due, deadline, _generation)) = self.pending_paste {
+            if now >= deadline { self.pending_paste = None; }
             else if now >= due && super::mac_paste::frontmost_pid() == Some(pid) {
                 self.pending_paste = None;
-                let sent = super::mac_paste::paste();
-                if queued { self.pet.finish_queue_pick(sent); }
-            }
-        }
-        let active = self.pet.panel.queue.next().is_some();
-        #[cfg(not(target_os = "macos"))]
-        let active = {
-            if self.staged_plain.is_some() && !self.pet.queue_output_valid() {
-                self.staged_plain = None;
-                self.pet.panel.queue_target_pending = false;
-                self.pet.finish_queue_pick(false);
-            }
-            active || self.staged_plain.is_some()
-        };
-        let active = active.then_some(self.pet.panel.queue_hotkey);
-        if self.queue_active != active {
-            self.queue_active = active;
-            self.pet.panel.clear_queue_shortcut_conflict();
-            if !self.hotkey.bind_queue(active.map(crate::hotkey::queue_hotkey)) && active.is_some() {
-                self.pet.queue_shortcut_failed();
+                super::mac_paste::paste();
             }
         }
         if now.duration_since(self.last_frame) >= TICK {
@@ -1799,23 +1694,6 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn destination_queue_pick(pet: &mut Pet, staged: &mut Option<bool>) -> Option<ClipPick> {
-    if let Some(plain) = *staged { pet.staged_queue_pick(plain) } else { pet.next_queue_pick() }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn finish_queue_attempt(pet: &mut Pet, staged: &mut Option<bool>, sent: bool) {
-    if !sent && staged.is_some() && pet.queue_output_valid() {
-        // Keep the original replay/combine ticket, not merely the next queue row.
-        pet.queue_message(crate::i18n::QueueText::Failed);
-    } else {
-        *staged = None;
-        pet.finish_queue_pick(sent);
-    }
-    pet.panel.queue_target_pending = staged.is_some();
-}
-
 fn local_command(code: KeyCode, mods: ModifiersState, repeat: bool) -> Option<KeyCode> {
     (!repeat && mods.is_empty()).then_some(code)
 }
@@ -1826,13 +1704,9 @@ fn nav_from_key(event: &winit::event::KeyEvent, ctrl: bool, shift: bool, alt: bo
     nav_from_key_parts(event.physical_key, &event.logical_key, event.repeat, ctrl, shift, alt)
 }
 
-fn nav_from_key_parts(physical: PhysicalKey, logical: &winit::keyboard::Key, repeat: bool,
-    ctrl: bool, shift: bool, alt: bool) -> Option<NavKey> {
-    if matches!(physical, PhysicalKey::Code(KeyCode::F2 | KeyCode::F3 |
-        KeyCode::F4 | KeyCode::F5 | KeyCode::F6 | KeyCode::F7))
-        && !crate::hotkey::accept_function_command(ctrl, shift, alt, repeat) {
-        return None;
-    }
+fn nav_from_key_parts(physical: PhysicalKey, logical: &winit::keyboard::Key, _repeat: bool,
+    ctrl: bool, _shift: bool, _alt: bool) -> Option<NavKey> {
+
     // Num Lock off (and some accessibility input) reports a physical numpad
     // position with a logical navigation key. Respect its OS meaning; digits
     // with Num Lock on must remain text/quick-copy input.
@@ -1869,12 +1743,6 @@ fn nav_from_key_parts(physical: PhysicalKey, logical: &winit::keyboard::Key, rep
         PhysicalKey::Code(KeyCode::Escape) => Some(NavKey::Esc),
         PhysicalKey::Code(KeyCode::Tab) => Some(NavKey::Tab), // source filter
         PhysicalKey::Code(KeyCode::KeyA) if ctrl => Some(NavKey::SelectAll),
-        PhysicalKey::Code(KeyCode::F2) => Some(NavKey::QueueView),
-        PhysicalKey::Code(KeyCode::F3) => Some(NavKey::QueueAdd),
-        PhysicalKey::Code(KeyCode::F4) => Some(NavKey::QueueReset),
-        PhysicalKey::Code(KeyCode::F5) => Some(NavKey::QueueReplay),
-        PhysicalKey::Code(KeyCode::F7) => Some(NavKey::QueueShortcut),
-        PhysicalKey::Code(KeyCode::F6) => Some(NavKey::QueueCombine),
         PhysicalKey::Code(KeyCode::KeyT) if ctrl => Some(NavKey::Tags),
         PhysicalKey::Code(KeyCode::KeyP) if ctrl => Some(NavKey::Pin),
         PhysicalKey::Code(KeyCode::KeyZ) if ctrl => Some(NavKey::Undo),
@@ -2175,48 +2043,6 @@ mod paste_tests {
         let (text, _) = poll.poll(12, policy.snapshot(), |_| Ok(Some("fresh after action"))).unwrap();
         assert_eq!(text, "fresh after action");
         assert!(poll.poll::<()>(12, policy.snapshot(), |_| panic!("handled twice")).is_none());
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn staged_replay_and_combine_retry_the_requested_output_after_failure() {
-        for combine in [false, true] {
-            for all_complete in [false, true] {
-                let mut pet = Pet::new(Persist::default());
-                pet.clips = crate::clipboard::ClipStore::default();
-                pet.on_copy("A".into(), None, None);
-                pet.open_panel();
-                pet.panel_nav(NavKey::QueueAdd);
-                pet.on_copy("B".into(), None, None);
-                pet.panel_nav(NavKey::QueueAdd);
-                assert_eq!(pet.next_queue_pick().unwrap().text, "A");
-                pet.finish_queue_pick(true);
-                if all_complete {
-                    assert_eq!(pet.next_queue_pick().unwrap().text, "B");
-                    pet.finish_queue_pick(true);
-                }
-                pet.panel_nav(NavKey::QueueView);
-                let pick = pet.panel_nav(if combine { NavKey::QueueCombine } else { NavKey::QueueReplay }).unwrap();
-                let want = if combine { "A\nB" } else if all_complete { "B" } else { "A" };
-                assert_eq!(pick.text, want);
-                let mut staged = Some(pick.plain_only);
-                pet.panel.queue_target_pending = true;
-                pet.queue_message(crate::i18n::QueueText::Target);
-                pet.panel_nav(NavKey::QueueShortcut);
-                assert!(matches!(pet.panel.queue_status, Some(crate::i18n::QueueText::Target)));
-                assert!(matches!(pet.panel.queue_shortcut_status(), crate::i18n::QueueText::NextKey));
-                let attempt = destination_queue_pick(&mut pet, &mut staged).unwrap();
-                assert_eq!(attempt.text, want);
-                // Clipboard lock, missing target, or failed OS output: no acknowledgement.
-                finish_queue_attempt(&mut pet, &mut staged, false);
-                assert!(staged.is_some(), "a failed staged action must keep its shortcut active");
-                assert_eq!(destination_queue_pick(&mut pet, &mut staged).unwrap().text, want);
-                finish_queue_attempt(&mut pet, &mut staged, true);
-                assert!(staged.is_none());
-                assert!(!pet.panel.queue_target_pending);
-                assert_eq!(pet.panel.queue.next().map(|c| c.text.as_str()), if all_complete { None } else { Some("B") });
-            }
-        }
     }
 
     #[test]

@@ -74,7 +74,6 @@ const CMD_AUTOSTART: usize = 12;
 const CMD_ABOUT: usize = 14;
 const CMD_EXIT: usize = 15;
 const CMD_PANEL: usize = 16;
-const CMD_QUEUE: usize = 56;
 const CMD_PASTEONSELECT: usize = 57;
 const CMD_CAPTURE: usize = 17;
 const CMD_UPDATE: usize = 18;
@@ -111,7 +110,6 @@ struct App {
     // clipboard
     ocr: Option<super::win_ocr::Job>,
     ocr_preview_owner: Option<HWND>,
-    queue_active: Option<u8>,
     suppress_clip: Option<super::win_privacy::ClipboardIdentity>,
     observed_clip: Option<super::win_privacy::ClipboardIdentity>,
     retry_capture: Option<(u32, u64)>,
@@ -167,18 +165,13 @@ struct PendingOutput {
     target: Option<super::win_focus::PasteTarget>,
     focus: Option<super::win_focus::PendingRestore>,
     clip: (u64, u64),
-    queue_revision: Option<u64>,
     deadline: std::time::Instant,
     ready: Option<super::win_output::Prepared>,
 }
 
-fn output_clip_current(pet: &mut Pet, origin: (u64, u64), queue_revision: Option<u64>) -> bool {
-    let clip = if let Some(revision) = queue_revision {
-        if !pet.queue_output_valid() || revision != pet.panel.queue.revision() { return false; }
-        pet.panel.queue.entries().iter().find(|clip| clip.id == origin.0)
-    } else { pet.clips.get(origin.0) };
+fn output_clip_current(pet: &mut Pet, origin: (u64, u64)) -> bool {
+    let clip = pet.clips.get(origin.0);
     clip.is_some_and(|clip| clip.image_generation == origin.1 && clip.image.is_some()
-        && (queue_revision.is_none() || !clip.source.as_deref().is_some_and(|source| pet.st.excludes(source)))
         && (clip.pinned || pet.st.retention_days == 0 || clip.ts >= crate::clipboard::now_ts()
             .saturating_sub(u64::from(pet.st.retention_days) * 86_400)))
 }
@@ -263,7 +256,7 @@ impl App {
             if !self.pet.panel_open() {
                 self.capture_paste_target();
             }
-            if matches!(command, crate::accessibility::Command::Focus | crate::accessibility::Command::SelectClip(_) | crate::accessibility::Command::SelectQueue(_) | crate::accessibility::Command::BeginSearch | crate::accessibility::Command::BeginTags(_)) {
+            if matches!(command, crate::accessibility::Command::Focus | crate::accessibility::Command::SelectClip(_) | crate::accessibility::Command::BeginSearch | crate::accessibility::Command::BeginTags(_)) {
                 SetForegroundWindow(hwnd); SetFocus(hwnd);
             }
             let pick = self.pet.apply_accessibility_command(command);
@@ -306,15 +299,7 @@ impl App {
         // a text choice. Never let slow conversion overwrite a newer output.
         self.cancel_output(false);
         if self.close_requested { return; }
-        if pick.queued
-            && (!self.pet.queue_output_valid()
-                || !self.paste_target.is_some_and(|target| target.valid())
-                || (!restore_panel_target
-                    && super::win_focus::PasteTarget::external() != self.paste_target))
-        {
-            self.pet.finish_queue_pick(false);
-            return;
-        }
+
         if let Some(image) = pick.image.take() {
             let epoch = self.pet.capture_epoch.load(std::sync::atomic::Ordering::Acquire);
             let sequence = unsafe { GetClipboardSequenceNumber() };
@@ -336,20 +321,18 @@ impl App {
                     sequence,
                     paste: pick.paste,
                     target, focus, clip,
-                    queue_revision: pick.queued.then(|| self.pet.panel.queue.revision()),
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                     ready: None,
                 });
                 self.output_worker.submit(self.output_serial, image);
                 self.pet.set_toast(t(self.pet.lang(), Msg::OutputPreparing).to_owned(), 5.0);
             } else {
-                if pick.queued { self.pet.finish_queue_pick(false); }
                 self.pet.set_toast(t(self.pet.lang(), Msg::OutputCancelled).to_owned(), 3.0);
             }
             return;
         }
         // A partial write still needs suppression. Paste needs a verified
-        // current generation, and queued paste requires all requested formats.
+        // current generation; ordinary text preserves best-effort rich formats.
         let write = unsafe {
             set_clipboard_rich(
                 self.hwnd,
@@ -358,22 +341,16 @@ impl App {
                 pick.plain_only,
             )
         };
-        let sequence = write.and_then(|write| write.acknowledge(&mut self.suppress_clip, pick.queued));
-        let sent = pick.paste && sequence.is_some() && self.paste_target.is_some_and(|target| {
-            submit_paste(target, restore_panel_target, sequence).is_ok()
-        });
-        if pick.queued {
-            self.pet.finish_queue_pick(sent);
+        let sequence = write.and_then(|write| write.acknowledge(&mut self.suppress_clip, false));
+        if pick.paste && sequence.is_some() {
+            if let Some(target) = self.paste_target { let _ = submit_paste(target, restore_panel_target, sequence); }
         }
     }
 
     fn cancel_output(&mut self, notice: bool) {
         self.output_worker.cancel();
-        if let Some(pending) = self.pending_output.take() {
-            if pending.queue_revision.is_some() { self.pet.finish_queue_pick(false); }
-            if notice {
-                self.pet.set_toast(t(self.pet.lang(), Msg::OutputCancelled).to_owned(), 3.0);
-            }
+        if self.pending_output.take().is_some() && notice {
+            self.pet.set_toast(t(self.pet.lang(), Msg::OutputCancelled).to_owned(), 3.0);
         }
     }
 
@@ -384,7 +361,7 @@ impl App {
             || std::time::Instant::now() >= pending.deadline
             || (pending.focus.is_none() && pending.target.is_some_and(|target| super::win_focus::PasteTarget::external() != Some(target)))
         { return false; }
-        output_clip_current(&mut self.pet, pending.clip, pending.queue_revision)
+        output_clip_current(&mut self.pet, pending.clip)
     }
 
     fn poll_output(&mut self) {
@@ -408,7 +385,6 @@ impl App {
         if let Some((serial, result)) = self.output_worker.poll() {
             if serial == pending.serial {
                 let Some(ready) = result else {
-                    if pending.queue_revision.is_some() { self.pet.finish_queue_pick(false); }
                     self.pet.set_toast(t(self.pet.lang(), Msg::OutputFailed).to_owned(), 3.0);
                     return;
                 };
@@ -434,9 +410,8 @@ impl App {
             }
             write_prepared_image_open(self.hwnd, ready)
         };
-        let sequence = write.and_then(|write| write.acknowledge(&mut self.suppress_clip, pending.queue_revision.is_some()));
+        let sequence = write.and_then(|write| write.acknowledge(&mut self.suppress_clip, false));
         let sent = sequence.is_some() && (!pending.paste || pending.target.is_none_or(|target| submit_paste(target, false, sequence).is_ok()));
-        if pending.queue_revision.is_some() { self.pet.finish_queue_pick(sent); }
         self.pet.set_toast(t(self.pet.lang(), if sent { Msg::ToastCopied } else { Msg::OutputFailed }).to_owned(), 2.5);
     }
 
@@ -471,7 +446,6 @@ impl App {
     fn ocr_key(&mut self, vk: u16) -> bool {
         use i18n::ImageTextMessage::*;
         if !matches!(vk, 0x77 | 0x79)
-            || self.pet.panel.queue_open
             || self.pet.workbench.open
             || self.pet.cat_picker.is_some()
             || self.pet.panel.tag_edit.is_some()
@@ -1282,7 +1256,7 @@ unsafe fn set_clipboard_image(hwnd: HWND, image: &ClipImage) -> Option<super::wi
         let dib_ok = write_format(8, &dib);
         let atom = png_atom();
         let png_ok = atom != 0 && write_format(atom, &png);
-        return super::win_privacy::close_write(hwnd, crate::paste_queue::image_write_completeness(dib_ok, png_ok));
+        return super::win_privacy::close_write(hwnd, super::win_privacy::image_write_completeness(dib_ok, png_ok));
     }
     None
 }
@@ -1293,7 +1267,7 @@ unsafe fn write_prepared_image_open(hwnd: HWND, image: &super::win_output::Prepa
     let dib_ok = write_format(8, &image.dib);
     let atom = png_atom();
     let png_ok = atom != 0 && write_format(atom, &image.png);
-    super::win_privacy::close_write(hwnd, crate::paste_queue::image_write_completeness(dib_ok, png_ok))
+    super::win_privacy::close_write(hwnd, super::win_privacy::image_write_completeness(dib_ok, png_ok))
 }
 
 /// Replaces the clipboard with `text` (CF_UNICODETEXT, always), plus the
@@ -1734,7 +1708,6 @@ unsafe fn create_context_menu(ms: &MenuSnapshot) -> HMENU {
         CMD_PANEL,
         wz(&i18n::menu_clipboard(lang, &ms.hotkey_label)).as_ptr(),
     );
-    AppendMenuW(menu, MF_STRING, CMD_QUEUE, wz(i18n::queue_button(lang, NavKey::QueueView, false)).as_ptr());
     AppendMenuW(
         menu,
         MF_STRING | chk(!ms.capture),
@@ -1972,15 +1945,14 @@ unsafe fn open_menu(hwnd: HWND) {
                     a.pet.dirty = true;
                 });
             }
-            CMD_QUEUE => {
+
+            CMD_PANEL => {
                 with_app(|a| {
                     a.paste_target = target;
-                    a.pet.apply_menu_action(MenuAction::OpenQueue);
+                    a.pet.show_window();
+                    a.pet.toggle_panel();
                     a.apply_window_level();
                 });
-            }
-            CMD_PANEL => {
-                with_app(|a| { a.paste_target = target; a.pet.toggle_panel(); });
             }
             CMD_CAPTURE => {
                 with_app(|a| {
@@ -2078,12 +2050,6 @@ fn map_nav_key(vk: u16, ctrl: bool) -> Option<NavKey> {
         0x1B => Some(NavKey::Esc),       // VK_ESCAPE
         0x09 => Some(NavKey::Tab),       // VK_TAB: source filter
         0x41 if ctrl => Some(NavKey::SelectAll),
-        0x71 => Some(NavKey::QueueView),
-        0x72 => Some(NavKey::QueueAdd),
-        0x73 => Some(NavKey::QueueReset),
-        0x74 => Some(NavKey::QueueReplay),
-        0x75 => Some(NavKey::QueueCombine),
-        0x76 => Some(NavKey::QueueShortcut),
         0x54 if ctrl => Some(NavKey::Tags), // Ctrl+T: edit tags
         0x50 if ctrl => Some(NavKey::Pin),  // Ctrl+P: pin clip
         0x5A if ctrl => Some(NavKey::Undo), // Ctrl+Z: undo delete
@@ -2172,7 +2138,6 @@ unsafe fn open_ocr_preview(owner: HWND) -> bool {
         };
         if a.ocr_preview_owner.is_some()
             || !panel_open
-            || a.pet.panel.queue_open
             || a.pet.workbench.open
             || a.pet.cat_picker.is_some()
             || a.pet.panel.tag_edit.is_some()
@@ -2344,9 +2309,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         with_app(|a| a.accessibility_actions(hwnd));
         return 0;
     }
-    // Queue/OCR F-keys are literal single-press commands, not Ctrl+F4,
+    // OCR F-keys are literal single-press commands, not Ctrl+F4,
     // Shift+F10 or autorepeat. Modified keys retain ordinary Windows handling.
-    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && (0x71..=0x79).contains(&wp) {
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && (0x77..=0x79).contains(&wp) {
         let ctrl = GetKeyState(0x11) < 0 || GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0;
         let shift = GetKeyState(0x10) < 0;
         let alt = GetKeyState(0x12) < 0;
@@ -2365,19 +2330,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some((seq, epoch)) = with_app(|a| a.retry_capture.take()).flatten() {
                     capture_notification(hwnd, seq, epoch);
                 }
-                with_app(|a| {
-                    let active = a.pet.panel.queue.next().map(|_| a.pet.panel.queue_hotkey);
-                    if active != a.queue_active {
-                        a.queue_active = active;
-                        a.pet.panel.clear_queue_shortcut_conflict();
-                        UnregisterHotKey(hwnd, 2);
-                        if let Some(index) = active {
-                            if RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, crate::hotkey::queue_hotkey(index).key as u32) == 0 {
-                                a.pet.queue_shortcut_failed();
-                            }
-                        }
-                    }
-                });
                 // restart request must run outside the APP borrow: DestroyWindow
                 // re-enters the wndproc and WM_DESTROY needs `with_app`
                 if with_app(|a| a.tick()).unwrap_or(false) {
@@ -2396,14 +2348,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_HOTKEY => {
-            if wp as i32 == 2 {
-                with_app(|a| {
-                    if let Some(target) = super::win_focus::PasteTarget::external() {
-                        a.paste_target = Some(target);
-                        if let Some(pick) = a.pet.next_queue_pick() { a.output_pick(pick, false); }
-                    }
-                });
-            }
+
             if wp as i32 == HOTKEY_ID {
                 with_app(|a| {
                     // The hotkey opens the panel as a caret-anchored flyout in
@@ -2676,7 +2621,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.ocr.take();
                 KillTimer(hwnd, TIMER_ID);
                 UnregisterHotKey(hwnd, HOTKEY_ID);
-                UnregisterHotKey(hwnd, 2);
+
                 RemoveClipboardFormatListener(hwnd);
                 tray_remove(hwnd);
             });
@@ -2882,7 +2827,6 @@ pub fn run() {
             pet,
             ocr: None,
             ocr_preview_owner: None,
-            queue_active: None,
             suppress_clip: None,
             observed_clip: None,
             retry_capture: None,
@@ -2951,31 +2895,12 @@ mod clipboard_tests {
         let chosen = pet.clips.by_index(0).unwrap().clone();
         pet.clips.undo_delete();
         let origin = (chosen.id, chosen.image_generation);
-        assert!(output_clip_current(&mut pet, origin, None));
+        assert!(output_clip_current(&mut pet, origin));
         pet.st.excluded_sources.push("Synthetic".into());
-        assert!(output_clip_current(&mut pet, origin, None), "preexisting exclusions control capture, not explicit access to saved history");
+        assert!(output_clip_current(&mut pet, origin), "preexisting exclusions control capture, not explicit access to saved history");
         pet.clips.delete(chosen.id);
         assert!(pet.clips.get(original.id).is_some());
-        assert!(!output_clip_current(&mut pet, origin, None), "identical image bytes in another row cannot authorize a stale selection");
-    }
-
-    #[test]
-    fn image_output_queue_snapshot_survives_history_eviction_but_not_queue_or_privacy_changes() {
-        let mut pet = Pet::new(Persist::default());
-        pet.clips = crate::clipboard::ClipStore::default();
-        let image = ClipImage::from_pixmap(&tiny_skia::Pixmap::new(2, 2).unwrap()).unwrap();
-        pet.clips.add_image(image, Some("Synthetic".into()));
-        let selected = pet.clips.by_index(0).unwrap().clone();
-        pet.panel.queue.toggle(&selected);
-        let origin = pet.next_queue_pick().unwrap().origin.unwrap();
-        let revision = pet.panel.queue.revision();
-        pet.clips.delete(selected.id); // Model capacity eviction, without a user revocation epoch.
-        assert!(output_clip_current(&mut pet, origin, Some(revision)), "queue owns its immutable snapshot independently of history capacity");
-        pet.st.excluded_sources.push("Synthetic".into());
-        assert!(!output_clip_current(&mut pet, origin, Some(revision)));
-        pet.st.excluded_sources.clear();
-        pet.panel.queue.clear();
-        assert!(!output_clip_current(&mut pet, origin, Some(revision)));
+        assert!(!output_clip_current(&mut pet, origin), "identical image bytes in another row cannot authorize a stale selection");
     }
 
     #[test]
@@ -3105,6 +3030,8 @@ mod clipboard_tests {
             unsafe {
                 let menu = create_context_menu(&snapshot);
                 assert!(!menu.is_null());
+                assert_eq!(GetMenuState(menu, 56, MF_BYCOMMAND), u32::MAX,
+                    "removed paste queue command must be absent in {lang:?}");
                 let found = (0..GetMenuItemCount(menu)).find(|&index| {
                     let mut text = [0u16; 256];
                     let size = GetMenuStringW(menu, index as u32, text.as_mut_ptr(), text.len() as i32, MF_BYPOSITION);
@@ -3144,8 +3071,8 @@ mod clipboard_tests {
     }
 
     const TARGET_ENV: &str = "CLIPCAT_SYNTHETIC_EDIT_DIR";
-    const FIRST: &str = "queue-dedicated";
-    const SECOND: &str = "queue-restored";
+    const FIRST: &str = "history-direct";
+    const SECOND: &str = "history-restored";
 
     unsafe fn pump_messages(mut observe: impl FnMut(&MSG)) {
         let mut msg: MSG = std::mem::zeroed();
@@ -3327,7 +3254,7 @@ mod clipboard_tests {
             process::Command,
             time::{Duration, Instant},
         };
-        let dir = std::env::temp_dir().join(format!("clipcat-queue-edit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("clipcat-history-edit-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3372,7 +3299,7 @@ mod clipboard_tests {
         assert_eq!(target.control_for_test(), edit);
         let sequence = set_clipboard_rich(owner, FIRST, None, true).unwrap()
             .acknowledge(&mut None, true).unwrap();
-        // The dedicated shortcut must preserve the control already in focus.
+        // Direct output must preserve the control already in focus.
         let after_close = GetClipboardSequenceNumber();
         let original_owner = windows_sys::Win32::System::DataExchange::GetClipboardOwner();
         let first = submit_paste(target, false, Some(sequence));
@@ -3400,14 +3327,14 @@ mod clipboard_tests {
         let own = super::super::win_focus::PasteTarget::external();
         assert_eq!(previous,panel);
         assert!(own.is_none());
-        // A normal user chooses the queue action after the editor has yielded to
+        // A normal user chooses a history row after the editor has yielded to
         // the panel. Pump the parent and await the editor's own deactivation.
         wait("yielded-to-panel");
         let second = set_clipboard_rich(owner, SECOND, None, true).unwrap()
             .acknowledge(&mut None, true).unwrap();
         assert_ne!(sequence, second);
         let refused = submit_paste(target, false, Some(second));
-        assert!(matches!(refused,Err(DispatchFailure::FocusChanged { .. })), "unexpected dedicated dispatch: {refused:?}");
+        assert!(matches!(refused,Err(DispatchFailure::FocusChanged { .. })), "unexpected direct dispatch: {refused:?}");
         let restored = submit_paste(target, true, Some(second));
         assert!(
             restored.is_ok(),

@@ -30,6 +30,27 @@ fn legacy_accessory_is_ignored_without_changing_the_selected_cat() {
     assert!(!serde_json::to_string(&p.st).unwrap().contains("accessory"));
 }
 
+#[test]
+fn retired_paste_queue_is_absent_from_menus_and_legacy_settings() {
+    for lang in ["en", "ko"] {
+        let state: Persist = serde_json::from_value(serde_json::json!({
+            "queue_hotkey": 2,
+            "cat_kind": "birman",
+            "lang": lang,
+            "paste_on_select": true,
+            "panel_autoclose": false
+        })).unwrap();
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert!(serialized.get("queue_hotkey").is_none(), "obsolete queue preference must not be saved again");
+        assert_eq!(state.cat_kind, "birman");
+        assert!(state.paste_on_select);
+        assert!(!state.panel_autoclose);
+        let p = Pet::new(state);
+        let menu = format!("{:?}", p.build_menu(hotkey::DEFAULT, false));
+        assert!(!menu.contains("Queue") && !menu.contains("대기열"), "retired queue must have no menu entry: {menu}");
+    }
+}
+
 /// First menu item (recursing into submenus) carrying `action`.
 fn menu_find(entries: &[MenuEntry], action: MenuAction) -> Option<&MenuItem> {
     for e in entries {

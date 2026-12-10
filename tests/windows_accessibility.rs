@@ -570,7 +570,7 @@ unsafe fn clipboard_matches(owner: HWND, text: &str) -> bool {
 }
 
 #[test]
-fn shipping_uia_provider_exposes_and_operates_gallery_history_search_tags_and_queue() {
+fn shipping_uia_provider_exposes_and_operates_gallery_history_search_and_tags() {
     let Some(_desktop) = desktop_guard() else {
         return;
     };
@@ -579,6 +579,16 @@ fn shipping_uia_provider_exposes_and_operates_gallery_history_search_tags_and_qu
         let _com = Com;
         let mut fixture = Fixture::launch();
         let client = Client::new(fixture.main, fixture.child.id());
+        // These former feature chords must be available while ClipCat runs.
+        let lease = CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), 0,
+            0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), std::ptr::null());
+        assert!(!lease.is_null());
+        for (id, key) in [(91, b'J'), (92, b'K'), (93, b'L')] {
+            assert_ne!(RegisterHotKey(lease, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key.into()), 0,
+                "former chord Ctrl+Alt+{} remains claimed", char::from(key));
+            UnregisterHotKey(lease, id);
+        }
+        DestroyWindow(lease);
         let owner = ClipboardOwner::new();
         let sentinel = owner.write("synthetic UIA selection sentinel");
         let choose = client.typed("Choose cat", UIA_ButtonControlTypeId);
@@ -711,24 +721,31 @@ fn shipping_uia_provider_exposes_and_operates_gallery_history_search_tags_and_qu
                 .then_some(())
         });
         client.snapshot("history");
-        invoke(&client.named("Resume capture"));
-        client.named("Pause capture");
-        client.named("uia-alpha 한글").SetFocus().unwrap();
-        wait("alpha selected after capture resume", || {
-            selected(&client.named("uia-alpha 한글")).then_some(())
+        // Retired feature entry points must be absent in both localized trees.
+        for name in ["Queue F2", "Add/remove F3", "Change shortcut", "대기열 F2", "추가/제거 F3"] {
+            assert!(client.find_in(&client.root, name).is_none(), "removed control: {name}");
+        }
+        let search = client.named("Search clipboard history");
+        search.SetFocus().unwrap();
+        value(&search, "uia-");
+        wait("exact history query before retired keys", || {
+            (search.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok()?.to_string() == "uia-").then_some(())
         });
-        invoke(&client.named("Add/remove F3"));
-        invoke(&client.named("Queue F2"));
-        client.typed("Change shortcut", UIA_ButtonControlTypeId)
-            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).unwrap();
-        let queued = client.named("uia-alpha 한글");
-        assert_eq!(
-            queued.CurrentControlType().unwrap(),
-            UIA_ListItemControlTypeId
-        );
-        assert_eq!(description(&queued), "Pending");
-        client.snapshot("queue");
-        invoke(&client.named("Back F2"));
+        for (vk, scan) in [(VK_F2, 0x3c), (VK_F3, 0x3d), (VK_F4, 0x3e), (VK_F5, 0x3f), (VK_F6, 0x40), (VK_F7, 0x41)] {
+            keyboard(fixture.main, vk, scan);
+            assert_eq!(search.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).unwrap().CurrentValue().unwrap().to_string(), "uia-");
+            client.named("uia-alpha 한글");
+            client.named("uia-beta");
+        }
+        value(&search, "");
+        invoke(&client.named("Language"));
+        client.named("클립보드 기록 검색");
+        for node in client.all() {
+            let name = node.CurrentName().unwrap().to_string();
+            assert!(!name.contains("F2") && !name.contains("F3") && !name.contains("대기열") && !name.contains("Queue"), "removed Korean control: {name}");
+        }
+        invoke(&client.named("언어"));
+        client.named("Search clipboard history");
         invoke(&client.named("Close"));
         client.typed("Clipboard", UIA_ButtonControlTypeId);
         #[cfg(not(feature = "portable"))]

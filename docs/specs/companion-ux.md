@@ -18,8 +18,8 @@ offline artwork and no activity/input monitoring. Preserve existing worktree edi
   remains explicit; browsing or closing must preserve the active cat/history.
 - Empty/search/paused clipboard states explain a concrete next step.
   Search and tag editors accept explicit Ctrl/Cmd+V, using the existing Unicode
-  input limits and selected-tag replacement. Queue/gallery/closed surfaces reject
-  it; pasting text into an editor does not select or output a clipboard item.
+  input limits and selected-tag replacement. The gallery and closed panel ignore
+  editor paste commands. Editing text preserves the current clipboard contents.
   Reading surfaces are opaque warm-white instead of showing desktop text through
   them. Rounded gallery cards/buttons match the companion controls; labels and
   silhouettes have separate space. First-use captions have an opaque backing for

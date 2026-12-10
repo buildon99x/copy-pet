@@ -180,13 +180,7 @@ fn image_picks_carry_selected_row_identity_when_deleted_copies_are_restored() {
         Some((selected.id, selected.image_generation)),
         "image bytes cannot identify the selected history row"
     );
-    p.panel.queue.toggle(&selected);
-    let queued = p.next_queue_pick().unwrap();
-    assert_eq!(
-        queued.origin,
-        Some((selected.id, selected.image_generation)),
-        "queued output must retain its snapshot identity"
-    );
+
 }
 
 #[test]
@@ -224,18 +218,6 @@ fn accessibility_clear_requires_confirmation_and_deleted_rows_are_inert() {
     assert!(p.apply_accessibility_command(A::Copy(id)).is_none());
     p.apply_accessibility_command(A::BeginTags(id));
     assert!(p.panel.tag_edit.is_none());
-}
-
-#[test]
-fn opening_queue_from_hidden_menu_restores_the_previous_visible_level() {
-    for level in [0, 1] {
-        let mut p = pet();
-        p.set_window_level(level);
-        p.set_window_level(2);
-        p.apply_menu_action(MenuAction::OpenQueue);
-        assert_eq!(p.window_level(), level, "an explicit menu entry must be visible");
-        assert!(p.embedded_panel_open() && p.panel.queue_open);
-    }
 }
 
 #[test]
@@ -1193,19 +1175,16 @@ fn companion_hover_only_repaints_entry_changes_and_does_not_wake_the_cat() {
 }
 
 #[test]
-fn gallery_preview_keys_take_precedence_over_retained_queue_view() {
+fn gallery_preview_keys_leave_history_unchanged() {
     let mut p=pet();
     p.open_panel();
-    p.on_copy("retained synthetic queue".into(),None,None);
-    p.panel_nav(NavKey::QueueAdd);
-    p.panel_nav(NavKey::QueueView);
-    assert!(p.panel.queue_open);
+    p.on_copy("retained synthetic history".into(),None,None);
     p.open_cat_picker();
     p.panel_char('4');
     assert!((16..=19).contains(&p.cat_picker.as_ref().unwrap().frame()),
-        "a previous queue view must not swallow gallery preview commands");
+        "gallery preview commands take precedence over history search");
     p.panel_nav(NavKey::Esc);
-    assert_eq!(p.panel.queue.entries().len(),1,"preview/cancel preserves the queue");
+    assert_eq!(p.clips.len(),1,"preview/cancel preserves history");
 }
 
 #[test]
@@ -1222,17 +1201,15 @@ fn editor_paste_updates_search_without_copying_or_submitting() {
 }
 
 #[test]
-fn editor_paste_rejects_closed_queue_and_gallery_surfaces() {
+fn editor_paste_rejects_closed_and_gallery_surfaces() {
     let mut p=pet();
     assert!(!p.panel_editor_paste("ignored"));
     p.open_panel(); p.clips.add_copy("retained".into(),None);
-    p.panel_nav(NavKey::QueueAdd); p.panel_nav(NavKey::QueueView);
-    assert!(!p.panel_editor_paste("ignored"));
-    p.panel_nav(NavKey::QueueView); p.open_cat_picker();
+    p.open_cat_picker();
     assert!(!p.panel_editor_paste("ignored"));
     p.panel_nav(NavKey::Esc);
     assert!(p.panel.query.is_empty());
-    assert_eq!(p.panel.queue.entries().len(),1);
+    assert_eq!(p.clips.len(),1);
 }
 
 #[test]
@@ -1389,159 +1366,23 @@ fn privacy_menu_keeps_existing_clips_and_restores_excluded_sources_after_clear()
 }
 
 #[test]
-fn ordered_queue_keeps_rich_and_image_snapshots_rejects_mixed_combine() {
+fn history_picks_keep_rich_and_image_payloads() {
     let mut p = pet();
-    p.open_panel();
-    let rich = RichFormats {
-        html: Some("<b>test</b>".into()),
-        rtf_b64: None,
-    };
-    p.on_copy_rich(
-        "test".into(),
-        Some("Writer".into()),
-        None,
-        Some(rich.clone()),
-    );
-    p.panel_nav(NavKey::QueueAdd);
+    let rich = RichFormats { html: Some("<b>test</b>".into()), rtf_b64: None };
+    p.on_copy_rich("test".into(), Some("Writer".into()), None, Some(rich.clone()));
+    let rich_id = p.clips.visible("")[0].id;
     let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
     p.on_copy_image(image.clone(), Some("Paint".into()), None);
-    p.panel_nav(NavKey::QueueAdd);
-    p.panel_nav(NavKey::QueueView);
-    assert!(p.panel_nav(NavKey::QueueCombine).is_none());
-    assert_eq!(p.next_queue_pick().unwrap().formats, Some(rich));
-    p.finish_queue_pick(true);
-    assert_eq!(p.next_queue_pick().unwrap().image, Some(image.clone()));
-    p.finish_queue_pick(false);
-    assert_eq!(p.next_queue_pick().unwrap().image, Some(image));
-    p.finish_queue_pick(true);
-    assert!(p.next_queue_pick().is_none());
-    assert!(p.panel_nav(NavKey::QueueReplay).unwrap().image.is_some());
-}
-
-#[test]
-fn ordered_queue_invalidation_rejects_pending_output_and_history_eviction_keeps_snapshot() {
-    let mut p = pet();
+    let image_clip = p.clips.visible("")[0].clone();
     p.open_panel();
-    p.on_copy("sensitive".into(), Some("Writer".into()), None);
-    p.panel_nav(NavKey::QueueAdd);
-    for i in 0..crate::clipboard::MAX_HISTORY {
-        p.clips.add_copy(format!("safe {i}"), None);
-    }
-    assert_eq!(p.next_queue_pick().unwrap().text, "sensitive");
-    p.apply_menu_action(MenuAction::ToggleExcludedSource("writer".into()));
-    assert!(!p.queue_output_valid());
-    p.finish_queue_pick(false);
-    assert!(p.next_queue_pick().is_none());
-    p.panel_nav(NavKey::QueueAdd);
-    p.run_action(PanelAction::Clear);
-    assert!(p.panel.queue.entries().is_empty());
-    p.on_copy("delete".into(), None, None);
-    p.panel_nav(NavKey::QueueAdd);
-    let id = p.panel.queue.next().unwrap().id;
-    p.run_action(PanelAction::Delete(id));
-    assert!(p.next_queue_pick().is_none());
-}
-
-#[test]
-fn ordered_queue_retention_pin_and_explicit_pause_apply_to_snapshots() {
-    let mut p = pet();
-    let clip = |id, pinned| {
-        serde_json::from_value(serde_json::json!({
-            "id": id, "text":"old", "source":null, "ts":1, "pinned":pinned
-        }))
-        .unwrap()
-    };
-    p.panel.queue.toggle(&clip(1, false));
-    p.panel.queue.toggle(&clip(2, true));
-    p.apply_menu_action(MenuAction::SetRetention(1));
-    assert_eq!(p.panel.queue.next().unwrap().id, 2);
-    p.apply_menu_action(MenuAction::ToggleCapture);
-    assert!(p.panel.queue.entries().is_empty());
-    assert!(p.next_queue_pick().is_none());
-}
-
-#[test]
-fn ordered_queue_bounds_and_staged_combination_are_stable() {
-    let mut p = pet();
+    let pick = p.run_action(PanelAction::Copy(rich_id)).unwrap();
+    assert_eq!(pick.formats, Some(rich));
+    assert!(!pick.plain_only);
     p.open_panel();
-    for i in 0..=crate::paste_queue::PasteQueue::LIMIT {
-        p.on_copy(format!("line-{i}"), None, None);
-        p.panel_nav(NavKey::QueueAdd);
-    }
-    assert_eq!(
-        p.panel.queue.entries().len(),
-        crate::paste_queue::PasteQueue::LIMIT
-    );
-    p.panel_nav(NavKey::QueueView);
-    let pick = p.panel_nav(NavKey::QueueCombine).unwrap();
-    assert!(pick.plain_only && pick.queued);
-    assert_eq!(p.staged_queue_pick(true).unwrap(), pick);
-    p.panel_nav(NavKey::QueueReset);
-    assert!(p.staged_queue_pick(true).is_none());
-}
-
-#[test]
-fn ordered_queue_shortcut_presets_keep_legacy_panel_binding_untouched() {
-    let state: Persist = serde_json::from_str("{}").unwrap();
-    assert_eq!(state.queue_hotkey, 0);
-    let panel_hotkey = state.hotkey.clone();
-    let mut p = Pet::new(state);
-    p.open_panel();
-    p.panel_nav(NavKey::QueueView);
-    for key in ['K', 'L', 'J'] {
-        p.panel_nav(NavKey::QueueShortcut);
-        assert_eq!(crate::hotkey::queue_hotkey(p.st.queue_hotkey).key, key);
-        assert_eq!(p.st.hotkey, panel_hotkey);
-    }
-}
-
-#[test]
-fn successful_queue_output_clears_staged_target_and_previous_failure_feedback() {
-    let mut p = pet();
-    p.open_panel();
-    p.on_copy("first".into(), None, None);
-    p.panel_nav(NavKey::QueueAdd);
-    p.on_copy("second".into(), None, None);
-    p.panel_nav(NavKey::QueueAdd);
-    p.panel_nav(NavKey::QueueView);
-    assert!(p.panel_nav(NavKey::Enter).is_some());
-    p.queue_message(crate::i18n::QueueText::Target);
-    assert!(p.staged_queue_pick(false).is_some());
-    p.finish_queue_pick(true);
-    assert!(p.panel.queue_status.is_none(), "submitted output no longer awaits a target");
-    assert_eq!(p.panel.queue.pending_count(), 1);
-    assert!(p.next_queue_pick().is_some());
-    p.finish_queue_pick(false);
-    assert!(matches!(p.panel.queue_status, Some(crate::i18n::QueueText::Failed)));
-    assert_eq!(p.panel.queue.pending_count(), 1);
-    assert!(p.next_queue_pick().is_some());
-    p.finish_queue_pick(true);
-    assert!(p.panel.queue_status.is_none(), "a successful retry must clear its old failure");
-    assert_eq!(p.panel.queue.pending_count(), 0);
-}
-
-#[test]
-fn queue_hint_distinguishes_inactive_conflicted_and_completed_bindings() {
-    use crate::i18n::QueueText::*;
-    let mut p = pet();
-    p.open_panel();
-    p.queue_shortcut_failed();
-    assert!(matches!(p.panel.queue_shortcut_status(), QueueEmpty));
-    p.on_copy("shortcut progress".into(), None, None);
-    p.panel_nav(NavKey::QueueAdd);
-    assert!(matches!(p.panel.queue_shortcut_status(), ShortcutFailed));
-    p.panel.clear_queue_shortcut_conflict();
-    assert!(p.panel.queue_status.is_none());
-    assert!(matches!(p.panel.queue_shortcut_status(), NextKey));
-    assert!(p.next_queue_pick().is_some());
-    p.finish_queue_pick(true);
-    assert!(matches!(p.panel.queue_shortcut_status(), QueueCompleted));
-    assert_eq!(p.panel.queue.pending_count(), 0);
-    assert_eq!(p.panel.queue.entries().len(), 1);
-    p.panel_nav(NavKey::QueueView);
-    assert!(p.panel_nav(NavKey::QueueReplay).is_some());
-    p.finish_queue_pick(true);
-    assert_eq!(p.panel.queue.pending_count(), 0);
+    let pick = p.run_action(PanelAction::Copy(image_clip.id)).unwrap();
+    assert_eq!(pick.image, Some(image));
+    assert_eq!(pick.origin, Some((image_clip.id, image_clip.image_generation)));
+    assert_eq!(p.clips.len(), 2, "copying does not consume history rows");
 }
 
 #[test]
@@ -1558,7 +1399,7 @@ fn ocr_result_requires_eligible_source_and_copies_only_recognized_plain_text() {
     assert!(!p.ocr_allowed(&clip));
     let pick = ClipPick::recognized_text("Receipt 12345");
     assert_eq!(pick.text, "Receipt 12345");
-    assert!(pick.plain_only && !pick.queued && !pick.paste);
+    assert!(pick.plain_only && !pick.paste);
     assert!(pick.image.is_none() && pick.formats.is_none());
     assert_eq!(clip.image, Some(image));
 }
@@ -1605,28 +1446,6 @@ fn closing_long_image_preview_returns_to_its_original_row_and_panel() {
         p.clips.delete(id);
         p.clips.undo_delete();
         assert!(!p.restore_image_preview(id, generation, flyout));
-    }
-}
-
-#[test]
-fn unpin_of_evicted_queued_row_revokes_replay_on_clear_or_expiry() {
-    for clear in [true, false] {
-        let mut p = pet();
-        p.open_panel();
-        p.on_copy("queued old pin".into(), None, None);
-        let id = p.panel.selected_id(&p.clips).unwrap();
-        p.run_action(PanelAction::TogglePin(id));
-        let mut snapshot = p.clips.get(id).unwrap().clone();
-        snapshot.ts = 1;
-        p.panel.queue.toggle(&snapshot);
-        p.next_queue_pick().unwrap();
-        p.finish_queue_pick(true);
-        for i in 0..crate::clipboard::MAX_HISTORY { p.clips.add_copy(format!("new {i}"), None); }
-        p.run_action(PanelAction::TogglePin(id));
-        assert!(p.clips.get(id).is_none());
-        if clear { p.run_action(PanelAction::Clear); }
-        else { p.apply_menu_action(MenuAction::SetRetention(1)); }
-        assert!(p.panel.queue.previous().is_none());
     }
 }
 

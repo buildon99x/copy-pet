@@ -39,8 +39,6 @@ fn x11_function_commands_follow_synthetic_text_input() {
                     "query": self.app.pet.panel.query,
                     "expected_query": "Linux synthetic",
                     "visible_matches": self.app.pet.panel.visible(&self.app.pet.clips).len(),
-                    "queued_items": self.app.pet.panel.queue.entries().len(),
-                    "queue_open": self.app.pet.panel.queue_open,
                     "query_acknowledged": self.query_ack.load(Ordering::Acquire),
                     "driver_done": self.done.load(Ordering::Acquire),
                     "controlled_focus_sync": self.controlled_focus,
@@ -125,7 +123,7 @@ fn x11_function_commands_follow_synthetic_text_input() {
                     done.store(true, Ordering::Release);
                     return;
                 }
-                for key in ["F3", "Down", "F3", "F2"] {
+                for key in ["F2", "F3", "F4", "F5", "F6", "F7", "Down", "Up"] {
                     if key.starts_with('F') {
                         assert!(std::process::Command::new("python3")
                             .arg(
@@ -222,13 +220,13 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 self.save();
                 assert_eq!(
                     self.app.pet.panel.query, "Linux synthetic",
-                    "exact production search before any queue commands; events={:?}",
+                    "exact production search before history navigation; events={:?}",
                     self.observed
                 );
                 assert_eq!(
                     self.app.pet.panel.visible(&self.app.pet.clips).len(),
                     3,
-                    "all synthetic rows must match before F3"
+                    "all synthetic rows must match before history navigation"
                 );
                 if self.controlled_focus {
                     assert_eq!(
@@ -243,20 +241,11 @@ fn x11_function_commands_follow_synthetic_text_input() {
                 self.save();
                 assert_eq!(
                     self.app.pet.panel.query, "Linux synthetic",
-                    "search changed during queue commands: {:?}",
+                    "search changed during retired shortcuts/history navigation: {:?}",
                     self.observed
                 );
-                assert_eq!(
-                    self.app.pet.panel.queue.entries().len(),
-                    if self.controlled_focus { 0 } else { 2 },
-                    "{:?}",
-                    self.observed
-                );
-                assert_eq!(
-                    self.app.pet.panel.queue_open, !self.controlled_focus,
-                    "{:?}",
-                    self.observed
-                );
+                assert_eq!(self.app.pet.panel.visible(&self.app.pet.clips).len(), 3);
+                assert!(self.app.pet.panel.open, "history remains open after retired F-keys");
                 el.exit();
             } else {
                 el.set_control_flow(ControlFlow::WaitUntil(

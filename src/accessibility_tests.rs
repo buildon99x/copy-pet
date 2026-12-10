@@ -173,51 +173,84 @@ fn search_value_action_targets_only_the_visible_editor() {
         model.action(&pet, Surface::Companion, &req)
             == Some(Command::SetSearch("고양이 synthetic".into()))
     );
-    pet.panel.queue_open = true;
+    pet.toggle_panel();
     assert!(model.action(&pet, Surface::Companion, &req).is_none());
 }
 
 #[test]
-fn queue_exposes_completion_and_controls_but_hides_history_and_search() {
-    let mut pet = pet();
-    pet.clips.add_copy("queued synthetic".into(), None);
-    pet.clips.add_copy("hidden synthetic history".into(), None);
-    let clip = pet.clips.visible("queued")[0].clone();
-    pet.panel.queue.toggle(&clip);
-    pet.panel.queue.acknowledge(clip.id, true);
-    pet.open_panel();
-    pet.panel.queue_open = true;
-    let mut model = Model::new();
-    let tree = model.update(&pet, Surface::Companion);
-    let (_, row) = named(&tree, "queued synthetic");
-    assert_eq!(row.state_description(), Some("Completed"));
-    named(&tree, "Queue · 0/1 remaining");
-    for label in [
-        "Earlier ←",
-        "Later →",
-        "Remove Del",
-        "Clear F4",
-        "Next Enter",
-        "Replay F5",
-        "Combine F6",
-        "Back F2",
-    ] {
-        assert_eq!(named(&tree, label).1.role(), Role::Button);
+fn history_has_no_retired_queue_actions_or_footer_buttons_in_either_language() {
+    for lang in [Lang::En, Lang::Ko] {
+        let mut pet = pet();
+        pet.st.set_lang(lang);
+        pet.clips
+            .add_copy("synthetic current history clip".into(), None);
+        for surface in [Surface::Companion, Surface::Flyout] {
+            match surface {
+                Surface::Companion => pet.open_panel(),
+                Surface::Flyout => pet.open_flyout(),
+            }
+            let mut model = Model::new();
+            let tree = model.update(&pet, surface);
+            let layout = pet.panel.active_layout();
+            assert!(tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::SearchInput));
+            assert!(tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::ListBoxOption));
+            assert!(
+                tree.nodes
+                    .iter()
+                    .filter(|(_, node)| node
+                        .bounds()
+                        .is_some_and(|bounds| bounds.y0 >= layout.footer_y as f64))
+                    .all(|(_, node)| !node.supports_action(Action::Click)),
+                "the history footer exposes count information only"
+            );
+            for text in tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value(), node.description()])
+                .flatten()
+            {
+                assert!(!["Queue", "대기열", "Add/remove", "추가/제거"]
+                    .iter()
+                    .any(|retired| text.contains(retired)));
+            }
+            for old_id in 70..=78 {
+                assert!(model
+                    .action(&pet, surface, &request(NodeId(old_id), Action::Click))
+                    .is_none());
+            }
+            let mut old_scroll = request(NodeId(64), Action::SetValue);
+            old_scroll.data = Some(ActionData::NumericValue(1.0));
+            assert!(model.action(&pet, surface, &old_scroll).is_none());
+            let (w, h) = if surface == Surface::Flyout {
+                pet.flyout_size()
+            } else {
+                pet.canvas_size()
+            };
+            let mut pm = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+            if surface == Surface::Flyout {
+                pet.render_flyout(&mut pm);
+            } else {
+                pet.render(&mut pm);
+            }
+            let pixel = pm
+                .pixel(
+                    (layout.row_x + layout.row_w * 0.85) as u32,
+                    (layout.footer_y + 1.0) as u32,
+                )
+                .unwrap();
+            assert_eq!(
+                (pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()),
+                (250, 248, 244, 255),
+                "the former queue-button area is ordinary card background"
+            );
+        }
     }
-    assert!(!tree
-        .nodes
-        .iter()
-        .any(|(_, n)| n.role() == Role::SearchInput));
-    assert!(!tree
-        .nodes
-        .iter()
-        .any(|(_, n)| n.label() == Some("hidden synthetic history")));
-    pet.panel.queue_target_pending = true;
-    assert!(model
-        .update(&pet, Surface::Companion)
-        .nodes
-        .iter()
-        .any(|(_, n)| n.label().is_some_and(|s| s.contains("Focus target"))));
 }
 
 #[test]
@@ -451,23 +484,6 @@ fn editor_delete_and_caret_keys_only_edit_the_focused_unicode_text() {
 }
 
 #[test]
-fn footer_action_identity_never_becomes_a_different_control_after_queue_opens() {
-    let mut pet = pet();
-    pet.open_panel();
-    let mut model = Model::new();
-    let tree = model.update(&pet, Surface::Companion);
-    let add = named(&tree, "Add/remove F3").0;
-    let queue = named(&tree, "Queue F2").0;
-    pet.panel.queue_open = true;
-    let next = model.update(&pet, Surface::Companion);
-    assert!(model
-        .action(&pet, Surface::Companion, &request(add, Action::Click))
-        .is_none());
-    assert_eq!(named(&next, "Back F2").0, queue);
-    assert_ne!(named(&next, "Later →").0, queue);
-}
-
-#[test]
 fn unchanged_animation_does_not_rebuild_tree_but_visible_semantic_changes_do() {
     let mut pet = pet();
     let mut model = Model::new();
@@ -493,7 +509,7 @@ fn unchanged_animation_does_not_rebuild_tree_but_visible_semantic_changes_do() {
 }
 
 #[test]
-fn scrollable_history_and_queue_own_their_rows_and_offer_page_navigation() {
+fn scrollable_history_owns_its_rows_and_offers_page_navigation() {
     let mut pet = pet();
     for i in 0..20 {
         pet.clips.add_copy(format!("synthetic scrolling {i}"), None);
@@ -527,21 +543,15 @@ fn scrollable_history_and_queue_own_their_rows_and_offer_page_navigation() {
             .unwrap()
             .0
     );
-    for clip in pet.clips.visible("").iter().take(16) {
-        pet.panel.queue.toggle(clip);
-    }
-    pet.panel.queue_open = true;
-    let tree = model.update(&pet, Surface::Companion);
-    let (_, list) = tree
+    let (_, list) = next
         .nodes
         .iter()
-        .find(|(_, n)| n.role() == Role::ListBox)
+        .find(|(_, node)| node.role() == Role::ListBox)
         .unwrap();
-    assert!(list.scroll_y_max().unwrap() > 0.0);
-    for (id, _) in tree
+    for (id, _) in next
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == Role::ListBoxOption)
+        .filter(|(_, node)| node.role() == Role::ListBoxOption)
     {
         assert!(list.children().contains(id));
     }
@@ -638,24 +648,12 @@ fn history_scrollbar_exposes_numeric_range_to_reach_rows_beyond_the_viewport() {
     );
     assert_eq!(
         model.scroll_key(&pet, Surface::Companion, NavKey::PageDown),
-        (
-            true,
-            Some(Command::ScrollTo {
-                queue: false,
-                position: 5
-            })
-        )
+        (true, Some(Command::ScrollTo { position: 5 }))
     );
     let mut req = request(id, Action::SetValue);
     req.data = Some(ActionData::NumericValue(10.0));
     let command = model.action(&pet, Surface::Companion, &req).unwrap();
-    assert_eq!(
-        command,
-        Command::ScrollTo {
-            queue: false,
-            position: 10
-        }
-    );
+    assert_eq!(command, Command::ScrollTo { position: 10 });
     pet.apply_accessibility_command(command);
     assert_eq!(pet.panel.scroll, 10);
     let next = model.update(&pet, Surface::Companion);
@@ -674,10 +672,7 @@ fn history_scrollbar_exposes_numeric_range_to_reach_rows_beyond_the_viewport() {
     req.data = Some(ActionData::NumericValue(1e100));
     assert_eq!(
         model.action(&pet, Surface::Companion, &req),
-        Some(Command::ScrollTo {
-            queue: false,
-            position: 15
-        })
+        Some(Command::ScrollTo { position: 15 })
     );
 }
 

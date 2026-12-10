@@ -68,7 +68,6 @@ unsafe extern "C" fn fired(_: *mut c_void, event: *mut c_void, data: *mut c_void
     }
     let action = match id.id {
         1 => HotkeyEvent::OpenPanel,
-        2 => HotkeyEvent::QueueNext,
         _ => return -9874,
     };
     let _ = proxy.send_event(action);
@@ -76,7 +75,7 @@ unsafe extern "C" fn fired(_: *mut c_void, event: *mut c_void, data: *mut c_void
 }
 pub struct RegisteredHotkey {
     handler: *mut c_void,
-    slots: [*mut c_void; 2],
+    slots: [*mut c_void; 1],
     _proxy: Box<EventLoopProxy<HotkeyEvent>>,
     // Prevent moving registration/teardown away from the main event loop.
     _main: std::marker::PhantomData<std::rc::Rc<()>>,
@@ -102,7 +101,7 @@ impl RegisteredHotkey {
         }
         Self {
             handler,
-            slots: [std::ptr::null_mut(); 2],
+            slots: [std::ptr::null_mut(); 1],
             _proxy: proxy,
             _main: std::marker::PhantomData,
         }
@@ -110,9 +109,7 @@ impl RegisteredHotkey {
     pub fn bind(&mut self, hk: Hotkey) -> bool {
         self.bind_slot(0, Some(hk))
     }
-    pub fn bind_queue(&mut self, hk: Option<Hotkey>) -> bool {
-        self.bind_slot(1, hk)
-    }
+
 
     fn bind_slot(&mut self, slot: usize, hk: Option<Hotkey>) -> bool {
         // SAFETY: this registration belongs to the main-thread handler.

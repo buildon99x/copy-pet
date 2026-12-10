@@ -19,25 +19,9 @@ pub const PRESETS: &[&str] = &[DEFAULT, "ctrl+shift+v", "alt+shift+v", "ctrl+shi
 #[cfg(target_os = "macos")]
 pub const PRESETS: &[&str] = &[DEFAULT, "win+shift+v", "alt+shift+v", "ctrl+shift+c"];
 
-/// Dedicated queue presets, all distinct from ordinary paste and panel presets.
-pub const QUEUE_KEYS: [char; 3] = ['J', 'K', 'L'];
-
 /// Local F-key commands are single presses, distinct from modified shortcuts.
 pub fn accept_function_command(ctrl: bool, shift: bool, alt: bool, repeat: bool) -> bool {
     !ctrl && !shift && !alt && !repeat
-}
-
-pub fn queue_hotkey(index: u8) -> Hotkey {
-    Hotkey {
-        ctrl: true,
-        alt: true,
-        shift: false,
-        win: false,
-        key: QUEUE_KEYS
-            .get(usize::from(index))
-            .copied()
-            .unwrap_or(QUEUE_KEYS[0]),
-    }
 }
 
 /// The result of the current registration attempt. Backends unregister the old

@@ -63,16 +63,14 @@ pub enum Command {
     ClearHistory,
     ToggleLanguage,
     Navigation(NavKey),
-    ScrollTo { queue: bool, position: usize },
+    ScrollTo { position: usize },
     SelectClip(u64),
-    SelectQueue(u64),
     Copy(u64),
     PasteText(u64),
     TogglePin(u64),
     More(u64),
     EditTags(u64),
     Delete(u64),
-    ToggleQueue(u64),
     BeginSearch,
     BeginTags(u64),
     SetSearch(String),
@@ -338,14 +336,14 @@ impl Snapshot {
 /// One model per native window. Clip identity, rather than row position, owns
 /// its node IDs. Allocated IDs are never recycled during the window lifetime.
 pub struct Model {
-    ids: BTreeMap<(bool, u64, u8), NodeId>,
+    ids: BTreeMap<(u64, u8), NodeId>,
     next_id: u64,
     focus: NodeId,
     active: bool,
     /// Ordinary Ctrl+A editing is independent from semantic Tab navigation.
     editing: bool,
     selection: Option<(NodeId, String, usize, usize)>,
-    revisions: Option<(u64, u64)>,
+    revisions: Option<u64>,
     fingerprint: Option<u64>,
     focus_fingerprint: Option<u64>,
     /// One rectangle only; independent from the published-tree fingerprint.
@@ -608,8 +606,8 @@ impl Model {
         };
         self.focus_bounds = Some((key, bounds));
     }
-    fn row_id(&mut self, queue: bool, clip: u64, slot: u8) -> NodeId {
-        *self.ids.entry((queue, clip, slot)).or_insert_with(|| {
+    fn row_id(&mut self, clip: u64, slot: u8) -> NodeId {
+        *self.ids.entry((clip, slot)).or_insert_with(|| {
             let id = NodeId(self.next_id);
             self.next_id += 1;
             id
@@ -657,8 +655,6 @@ impl Model {
         } else if panel_visible {
             if pet.cat_picker.is_some() {
                 2
-            } else if pet.panel.queue_open {
-                4
             } else {
                 3
             }
@@ -722,7 +718,6 @@ impl Model {
             .hash(&mut h);
         (
             pet.clips.version(),
-            p.queue.revision(),
             p.query.as_str(),
             &p.tag_edit,
             p.tag_select_all,
@@ -734,19 +729,7 @@ impl Model {
             p.expanded,
         )
             .hash(&mut h);
-        (
-            p.queue_open,
-            p.queue_sel,
-            p.queue_hotkey,
-            p.queue_conflict,
-            p.queue_target_pending,
-            p.queue_status.map(|s| s as u8),
-            pet.st.clip_capture,
-        )
-            .hash(&mut h);
-        for entry in p.queue.entries() {
-            (entry.id, p.queue.is_completed(entry.id), entry.pinned).hash(&mut h);
-        }
+        pet.st.clip_capture.hash(&mut h);
         for value in [p.w, p.h, p.off.0, p.off.1, pet.scale()] {
             value.to_bits().hash(&mut h);
         }
@@ -801,7 +784,6 @@ impl Model {
                     _ => return None,
                 };
                 return Some(Command::ScrollTo {
-                    queue: id == NodeId(64),
                     position: value.round().clamp(0.0, max) as usize,
                 });
             }
@@ -986,7 +968,7 @@ impl Model {
             return (false, None);
         }
         let snapshot = self.snapshot(pet, surface);
-        let Some((id, node)) = snapshot
+        let Some((_, node)) = snapshot
             .nodes
             .iter()
             .find(|(id, node)| *id == self.focus && node.role() == Role::Slider)
@@ -1008,7 +990,6 @@ impl Model {
         (
             true,
             Some(Command::ScrollTo {
-                queue: *id == NodeId(64),
                 position: value.clamp(0.0, max) as usize,
             }),
         )
@@ -1106,26 +1087,13 @@ impl Model {
         {
             self.snapshot_builds += 1;
         }
-        let revisions = (pet.clips.version(), pet.panel.queue.revision());
+        let revisions = pet.clips.version();
         if self.revisions != Some(revisions) {
             let history: BTreeSet<_> = (0..pet.clips.len())
                 .filter_map(|index| pet.clips.by_index(index))
                 .map(|clip| clip.id)
                 .collect();
-            let queue: BTreeSet<_> = pet
-                .panel
-                .queue
-                .entries()
-                .iter()
-                .map(|clip| clip.id)
-                .collect();
-            self.ids.retain(|(queued, id, _), _| {
-                if *queued {
-                    queue.contains(id)
-                } else {
-                    history.contains(id)
-                }
-            });
+            self.ids.retain(|(id, _), _| history.contains(id));
             self.revisions = Some(revisions);
         }
         let lang = pet.lang();
@@ -1253,423 +1221,286 @@ impl Model {
         if pet.workbench.open {
             return s;
         }
-        if !pet.panel.queue_open {
-            for (id, x, msg, command) in [
-                (10, l.btn_view_x, Msg::TipView, Command::ToggleView),
-                (11, l.btn_filter_x, Msg::TipFilter, Command::CycleSource),
-                (
-                    12,
-                    l.btn_pause_x,
-                    if pet.st.clip_capture {
-                        Msg::TipPause
-                    } else {
-                        Msg::TipResume
-                    },
-                    Command::ToggleCapture,
-                ),
-                (13, l.btn_clear_x, Msg::TipClear, Command::ClearHistory),
-                (14, l.btn_lang_x, Msg::TipLang, Command::ToggleLanguage),
-                (15, l.btn_close_x, Msg::TipClose, Command::Close),
-            ] {
-                s.button(
-                    ROOT,
-                    NodeId(id),
-                    i18n::t(lang, msg),
-                    bounds(x, l.btn_y, panel::BTN, panel::BTN),
-                    command,
-                );
-            }
-            for (id, value) in [
-                (
-                    10,
-                    if pet.panel.view == 0 {
-                        a(A::ListView)
-                    } else {
-                        a(A::CardView)
-                    },
-                ),
-                (11, pet.panel.source.as_deref().unwrap_or(a(A::SourceAll))),
-                (14, lang.short_label()),
-            ] {
-                s.nodes
-                    .iter_mut()
-                    .find(|(key, _)| *key == NodeId(id))
-                    .unwrap()
-                    .1
-                    .set_value(summary(value));
-            }
-            if pet.panel.clear_armed {
-                s.nodes
-                    .iter_mut()
-                    .find(|(id, _)| *id == NodeId(13))
-                    .unwrap()
-                    .1
-                    .set_description(i18n::t(lang, Msg::ToastClearConfirm));
-            }
-            let (id, value, command, label) = if let Some((id, draft)) = &pet.panel.tag_edit {
-                (
-                    Some(*id),
-                    draft.as_str(),
-                    Command::BeginTags(*id),
-                    a(A::Tags),
-                )
-            } else {
-                (
-                    None,
-                    pet.panel.query.as_str(),
-                    Command::BeginSearch,
-                    a(A::Search),
-                )
-            };
-            let editor_id = if let Some(id) = id {
-                self.row_id(false, id, 7)
-            } else {
-                NodeId(40)
-            };
-            let run = if let Some(id) = id {
-                self.row_id(false, id, 8)
-            } else {
-                NodeId(41)
-            };
-            let mut node = Node::new(if id.is_some() {
-                Role::TextInput
-            } else {
-                Role::SearchInput
-            });
-            node.set_label(label);
-            node.set_value(value);
-            node.set_bounds(bounds(l.search_x, l.search_y, l.search_w, l.search_h));
-            node.add_action(Action::SetValue);
-            node.add_action(Action::ReplaceSelectedText);
-            node.add_action(Action::SetTextSelection);
-            let len = value.chars().count();
-            let (anchor, focus) = self
-                .selection
-                .as_ref()
-                .filter(|(key, text, _, _)| *key == editor_id && text == value)
-                .map(|(_, _, a, b)| (*a, *b))
-                .unwrap_or(if id.is_some() && pet.panel.tag_select_all {
-                    (0, len)
+        for (id, x, msg, command) in [
+            (10, l.btn_view_x, Msg::TipView, Command::ToggleView),
+            (11, l.btn_filter_x, Msg::TipFilter, Command::CycleSource),
+            (
+                12,
+                l.btn_pause_x,
+                if pet.st.clip_capture {
+                    Msg::TipPause
                 } else {
-                    (len, len)
-                });
-            let editor = Editor {
-                id,
-                value: value.into(),
-                run,
-                selection: (anchor, focus),
-            };
-            node.set_text_selection(TextSelection {
-                anchor: TextPosition {
-                    node: run,
-                    character_index: anchor,
+                    Msg::TipResume
                 },
-                focus: TextPosition {
-                    node: run,
-                    character_index: focus,
-                },
-            });
-            s.add(ROOT, editor_id, node, None, Some(command));
-            let mut text = Node::new(Role::TextRun);
-            text.set_value(value);
-            text.set_character_lengths(
-                value
-                    .chars()
-                    .map(|c| c.len_utf8() as u8)
-                    .collect::<Vec<_>>(),
-            );
-            text.set_bounds(bounds(l.search_x, l.search_y, l.search_w, l.search_h));
-            s.add(editor_id, run, text, None, None);
-            s.editors.insert(editor_id, editor);
-            let visible = pet.panel.visible(&pet.clips);
-            let mut list = Node::new(Role::ListBox);
-            list.set_label(i18n::t(lang, Msg::PanelTitle));
-            list.set_bounds(bounds(l.row_x, l.rows_y, l.row_w, l.rows as f32 * l.row_h));
-            list.set_scroll_y_min(0.0);
-            list.set_scroll_y_max(visible.len().saturating_sub(l.rows) as f64);
-            list.set_scroll_y(pet.panel.scroll as f64);
-            if pet.panel.scroll > 0 {
-                list.add_action(Action::ScrollUp);
-            }
-            if pet.panel.scroll + l.rows < visible.len() {
-                list.add_action(Action::ScrollDown);
-            }
-            s.add(ROOT, NodeId(50), list, None, None);
-            if visible.len() > l.rows {
-                s.scrollbar(
-                    NodeId(53),
-                    a(A::ScrollHistory),
-                    bounds(
-                        l.card_x + l.card_w - 7.0,
-                        l.rows_y + 2.0,
-                        3.5,
-                        l.row_h * l.rows as f32 - 4.0,
-                    ),
-                    pet.panel.scroll,
-                    visible.len() - l.rows,
-                    l.rows,
-                );
-            }
-            for (index, clip) in visible
-                .iter()
-                .enumerate()
-                .skip(pet.panel.scroll)
-                .take(l.rows)
-            {
-                let y = l.rows_y + (index - pet.panel.scroll) as f32 * l.row_h;
-                let row = self.row_id(false, clip.id, 0);
-                let mut node = Node::new(Role::ListBoxOption);
-                node.set_label(clip_label(pet, clip));
-                node.set_selected(index == pet.panel.sel);
-                node.set_position_in_set(index + 1);
-                node.set_size_of_set(visible.len());
-                node.set_bounds(bounds(l.row_x, y, l.row_w, l.row_h));
-                let meta = format!(
-                    "{} {}",
-                    summary(clip.source.as_deref().unwrap_or("")),
-                    summary(&clip.tags.join(", "))
-                );
-                if !meta.trim().is_empty() {
-                    node.set_description(meta);
-                }
-                s.add(
-                    NodeId(50),
-                    row,
-                    node,
-                    Some(Command::SelectClip(clip.id)),
-                    Some(Command::SelectClip(clip.id)),
-                );
-                let right = l.row_x + l.row_w;
-                let copy = self.row_id(false, clip.id, 6);
-                let cluster = if pet.panel.expanded == Some(clip.id) {
-                    3.0 * panel::ACT_ZONE
-                } else {
-                    panel::OVF_ZONE + panel::PIN_ZONE
-                };
-                s.button(
-                    row,
-                    copy,
-                    a(A::Copy),
-                    bounds(l.row_x, y, l.row_w - cluster, l.row_h),
-                    Command::Copy(clip.id),
-                );
-                if pet.panel.expanded == Some(clip.id) {
-                    for (slot, offset, label, command) in [
-                        (3, 3.0, A::Tags, Command::EditTags(clip.id)),
-                        (4, 2.0, A::PasteText, Command::PasteText(clip.id)),
-                        (5, 1.0, A::Delete, Command::Delete(clip.id)),
-                    ] {
-                        if slot == 4 && clip.image.is_some() {
-                            continue;
-                        }
-                        let id = self.row_id(false, clip.id, slot);
-                        s.button(
-                            row,
-                            id,
-                            a(label),
-                            bounds(
-                                right - offset * panel::ACT_ZONE,
-                                y,
-                                panel::ACT_ZONE,
-                                l.row_h,
-                            ),
-                            command,
-                        );
-                    }
-                } else {
-                    let pin = self.row_id(false, clip.id, 1);
-                    s.button(
-                        row,
-                        pin,
-                        i18n::t(
-                            lang,
-                            if clip.pinned {
-                                Msg::TipUnpin
-                            } else {
-                                Msg::TipPin
-                            },
-                        ),
-                        bounds(
-                            right - panel::OVF_ZONE - panel::PIN_ZONE,
-                            y,
-                            panel::PIN_ZONE,
-                            l.row_h,
-                        ),
-                        Command::TogglePin(clip.id),
-                    );
-                    s.nodes
-                        .iter_mut()
-                        .find(|(id, _)| *id == pin)
-                        .unwrap()
-                        .1
-                        .set_toggled(clip.pinned.into());
-                    let more = self.row_id(false, clip.id, 2);
-                    s.button(
-                        row,
-                        more,
-                        a(A::More),
-                        bounds(right - panel::OVF_ZONE, y, panel::OVF_ZONE, l.row_h),
-                        Command::More(clip.id),
-                    );
-                }
-            }
-            if visible.is_empty() {
-                s.label(
-                    NodeId(51),
-                    i18n::t(
-                        lang,
-                        if !pet.st.clip_capture && pet.clips.is_empty() {
-                            Msg::PausedEmpty
-                        } else if pet.clips.is_empty() {
-                            Msg::PanelEmpty
-                        } else {
-                            Msg::PanelNoMatch
-                        },
-                    ),
-                    bounds(l.row_x, l.rows_y, l.row_w, l.row_h),
-                );
-            }
-            s.label(
-                NodeId(52),
-                &i18n::clip_count(lang, pet.clips.len(), pet.clips.pinned_count()),
-                bounds(l.row_x, l.footer_y, l.row_w, 15.0),
-            );
-        } else {
-            let queue = &pet.panel.queue;
-            let rows = ((l.footer_y - 46.0 - l.rows_y) / 22.0).max(1.0) as usize;
-            let mut list = Node::new(Role::ListBox);
-            list.set_label(i18n::queue_button(lang, NavKey::QueueView, false));
-            list.set_bounds(bounds(l.row_x, l.rows_y, l.row_w, rows as f32 * 22.0));
-            list.set_scroll_y_min(0.0);
-            list.set_scroll_y_max(queue.entries().len().saturating_sub(rows) as f64);
-            list.set_scroll_y(pet.panel.queue_start() as f64);
-            if pet.panel.queue_start() > 0 {
-                list.add_action(Action::ScrollUp);
-            }
-            if pet.panel.queue_start() + rows < queue.entries().len() {
-                list.add_action(Action::ScrollDown);
-            }
-            s.add(ROOT, NodeId(63), list, None, None);
-            if queue.entries().len() > rows {
-                s.scrollbar(
-                    NodeId(64),
-                    a(A::ScrollQueue),
-                    bounds(
-                        l.card_x + l.card_w - 7.0,
-                        l.rows_y + 2.0,
-                        3.5,
-                        22.0 * rows as f32 - 4.0,
-                    ),
-                    pet.panel.queue_start(),
-                    queue.entries().len() - rows,
-                    rows,
-                );
-            }
-            s.label(
-                NodeId(60),
-                &i18n::queue_progress(lang, queue.pending_count(), queue.entries().len()),
-                bounds(l.row_x, l.btn_y, l.row_w, 20.0),
-            );
-            s.button(
-                ROOT,
-                NodeId(61),
-                a(A::ChangeShortcut),
-                bounds(l.search_x, l.search_y, l.search_w, l.search_h),
-                Command::Navigation(NavKey::QueueShortcut),
-            );
-            s.nodes
-                .iter_mut()
-                .find(|(id, _)| *id == NodeId(61))
-                .unwrap()
-                .1
-                .set_value(format!(
-                    "{} · {}",
-                    crate::hotkey::queue_hotkey(pet.panel.queue_hotkey).display(),
-                    i18n::queue_text(lang, pet.panel.queue_shortcut_status())
-                ));
-            for (row, (index, clip)) in queue
-                .entries()
-                .iter()
-                .enumerate()
-                .skip(pet.panel.queue_start())
-                .enumerate()
-            {
-                let y = l.rows_y + row as f32 * 22.0;
-                if y + 22.0 > l.footer_y - 46.0 {
-                    break;
-                }
-                let id = self.row_id(true, clip.id, 0);
-                let mut node = Node::new(Role::ListBoxOption);
-                node.set_label(clip_label(pet, clip));
-                node.set_selected(
-                    index
-                        == pet
-                            .panel
-                            .queue_sel
-                            .min(queue.entries().len().saturating_sub(1)),
-                );
-                node.set_bounds(bounds(l.row_x, y, l.row_w, 21.0));
-                node.set_position_in_set(index + 1);
-                node.set_size_of_set(queue.entries().len());
-                node.set_state_description(a(if queue.is_completed(clip.id) {
-                    A::QueueDone
-                } else {
-                    A::QueuePending
-                }));
-                node.set_description(a(if queue.is_completed(clip.id) {
-                    A::QueueDone
-                } else {
-                    A::QueuePending
-                }));
-                s.add(
-                    NodeId(63),
-                    id,
-                    node,
-                    Some(Command::SelectQueue(clip.id)),
-                    Some(Command::SelectQueue(clip.id)),
-                );
-            }
-            if let Some(status) = pet.panel.queue_status.or_else(|| {
-                pet.panel
-                    .queue_target_pending
-                    .then_some(i18n::QueueText::Target)
-            }) {
-                let text = if matches!(status, i18n::QueueText::Target) {
-                    i18n::queue_target(
-                        lang,
-                        &crate::hotkey::queue_hotkey(pet.panel.queue_hotkey).display(),
-                    )
-                } else {
-                    i18n::queue_text(lang, status).to_owned()
-                };
-                s.label(
-                    NodeId(62),
-                    &text,
-                    bounds(l.row_x, l.footer_y, l.row_w, 15.0),
-                );
-            }
-        }
-        for (key, x, y, w) in pet.panel.queue_buttons() {
-            let id = match key {
-                NavKey::QueueAdd => 70,
-                NavKey::QueueView => 71,
-                NavKey::Left => 72,
-                NavKey::Right => 73,
-                NavKey::Delete => 74,
-                NavKey::QueueReset => 75,
-                NavKey::Enter => 76,
-                NavKey::QueueReplay => 77,
-                NavKey::QueueCombine => 78,
-                _ => continue,
-            };
+                Command::ToggleCapture,
+            ),
+            (13, l.btn_clear_x, Msg::TipClear, Command::ClearHistory),
+            (14, l.btn_lang_x, Msg::TipLang, Command::ToggleLanguage),
+            (15, l.btn_close_x, Msg::TipClose, Command::Close),
+        ] {
             s.button(
                 ROOT,
                 NodeId(id),
-                i18n::queue_button(lang, key, pet.panel.queue_open),
-                bounds(x, y, w, if pet.panel.queue_open { 21.0 } else { 15.0 }),
-                Command::Navigation(key),
+                i18n::t(lang, msg),
+                bounds(x, l.btn_y, panel::BTN, panel::BTN),
+                command,
             );
         }
+        for (id, value) in [
+            (
+                10,
+                if pet.panel.view == 0 {
+                    a(A::ListView)
+                } else {
+                    a(A::CardView)
+                },
+            ),
+            (11, pet.panel.source.as_deref().unwrap_or(a(A::SourceAll))),
+            (14, lang.short_label()),
+        ] {
+            s.nodes
+                .iter_mut()
+                .find(|(key, _)| *key == NodeId(id))
+                .unwrap()
+                .1
+                .set_value(summary(value));
+        }
+        if pet.panel.clear_armed {
+            s.nodes
+                .iter_mut()
+                .find(|(id, _)| *id == NodeId(13))
+                .unwrap()
+                .1
+                .set_description(i18n::t(lang, Msg::ToastClearConfirm));
+        }
+        let (id, value, command, label) = if let Some((id, draft)) = &pet.panel.tag_edit {
+            (
+                Some(*id),
+                draft.as_str(),
+                Command::BeginTags(*id),
+                a(A::Tags),
+            )
+        } else {
+            (
+                None,
+                pet.panel.query.as_str(),
+                Command::BeginSearch,
+                a(A::Search),
+            )
+        };
+        let editor_id = if let Some(id) = id {
+            self.row_id(id, 7)
+        } else {
+            NodeId(40)
+        };
+        let run = if let Some(id) = id {
+            self.row_id(id, 8)
+        } else {
+            NodeId(41)
+        };
+        let mut node = Node::new(if id.is_some() {
+            Role::TextInput
+        } else {
+            Role::SearchInput
+        });
+        node.set_label(label);
+        node.set_value(value);
+        node.set_bounds(bounds(l.search_x, l.search_y, l.search_w, l.search_h));
+        node.add_action(Action::SetValue);
+        node.add_action(Action::ReplaceSelectedText);
+        node.add_action(Action::SetTextSelection);
+        let len = value.chars().count();
+        let (anchor, focus) = self
+            .selection
+            .as_ref()
+            .filter(|(key, text, _, _)| *key == editor_id && text == value)
+            .map(|(_, _, a, b)| (*a, *b))
+            .unwrap_or(if id.is_some() && pet.panel.tag_select_all {
+                (0, len)
+            } else {
+                (len, len)
+            });
+        let editor = Editor {
+            id,
+            value: value.into(),
+            run,
+            selection: (anchor, focus),
+        };
+        node.set_text_selection(TextSelection {
+            anchor: TextPosition {
+                node: run,
+                character_index: anchor,
+            },
+            focus: TextPosition {
+                node: run,
+                character_index: focus,
+            },
+        });
+        s.add(ROOT, editor_id, node, None, Some(command));
+        let mut text = Node::new(Role::TextRun);
+        text.set_value(value);
+        text.set_character_lengths(
+            value
+                .chars()
+                .map(|c| c.len_utf8() as u8)
+                .collect::<Vec<_>>(),
+        );
+        text.set_bounds(bounds(l.search_x, l.search_y, l.search_w, l.search_h));
+        s.add(editor_id, run, text, None, None);
+        s.editors.insert(editor_id, editor);
+        let visible = pet.panel.visible(&pet.clips);
+        let mut list = Node::new(Role::ListBox);
+        list.set_label(i18n::t(lang, Msg::PanelTitle));
+        list.set_bounds(bounds(l.row_x, l.rows_y, l.row_w, l.rows as f32 * l.row_h));
+        list.set_scroll_y_min(0.0);
+        list.set_scroll_y_max(visible.len().saturating_sub(l.rows) as f64);
+        list.set_scroll_y(pet.panel.scroll as f64);
+        if pet.panel.scroll > 0 {
+            list.add_action(Action::ScrollUp);
+        }
+        if pet.panel.scroll + l.rows < visible.len() {
+            list.add_action(Action::ScrollDown);
+        }
+        s.add(ROOT, NodeId(50), list, None, None);
+        if visible.len() > l.rows {
+            s.scrollbar(
+                NodeId(53),
+                a(A::ScrollHistory),
+                bounds(
+                    l.card_x + l.card_w - 7.0,
+                    l.rows_y + 2.0,
+                    3.5,
+                    l.row_h * l.rows as f32 - 4.0,
+                ),
+                pet.panel.scroll,
+                visible.len() - l.rows,
+                l.rows,
+            );
+        }
+        for (index, clip) in visible
+            .iter()
+            .enumerate()
+            .skip(pet.panel.scroll)
+            .take(l.rows)
+        {
+            let y = l.rows_y + (index - pet.panel.scroll) as f32 * l.row_h;
+            let row = self.row_id(clip.id, 0);
+            let mut node = Node::new(Role::ListBoxOption);
+            node.set_label(clip_label(pet, clip));
+            node.set_selected(index == pet.panel.sel);
+            node.set_position_in_set(index + 1);
+            node.set_size_of_set(visible.len());
+            node.set_bounds(bounds(l.row_x, y, l.row_w, l.row_h));
+            let meta = format!(
+                "{} {}",
+                summary(clip.source.as_deref().unwrap_or("")),
+                summary(&clip.tags.join(", "))
+            );
+            if !meta.trim().is_empty() {
+                node.set_description(meta);
+            }
+            s.add(
+                NodeId(50),
+                row,
+                node,
+                Some(Command::SelectClip(clip.id)),
+                Some(Command::SelectClip(clip.id)),
+            );
+            let right = l.row_x + l.row_w;
+            let copy = self.row_id(clip.id, 6);
+            let cluster = if pet.panel.expanded == Some(clip.id) {
+                3.0 * panel::ACT_ZONE
+            } else {
+                panel::OVF_ZONE + panel::PIN_ZONE
+            };
+            s.button(
+                row,
+                copy,
+                a(A::Copy),
+                bounds(l.row_x, y, l.row_w - cluster, l.row_h),
+                Command::Copy(clip.id),
+            );
+            if pet.panel.expanded == Some(clip.id) {
+                for (slot, offset, label, command) in [
+                    (3, 3.0, A::Tags, Command::EditTags(clip.id)),
+                    (4, 2.0, A::PasteText, Command::PasteText(clip.id)),
+                    (5, 1.0, A::Delete, Command::Delete(clip.id)),
+                ] {
+                    if slot == 4 && clip.image.is_some() {
+                        continue;
+                    }
+                    let id = self.row_id(clip.id, slot);
+                    s.button(
+                        row,
+                        id,
+                        a(label),
+                        bounds(
+                            right - offset * panel::ACT_ZONE,
+                            y,
+                            panel::ACT_ZONE,
+                            l.row_h,
+                        ),
+                        command,
+                    );
+                }
+            } else {
+                let pin = self.row_id(clip.id, 1);
+                s.button(
+                    row,
+                    pin,
+                    i18n::t(
+                        lang,
+                        if clip.pinned {
+                            Msg::TipUnpin
+                        } else {
+                            Msg::TipPin
+                        },
+                    ),
+                    bounds(
+                        right - panel::OVF_ZONE - panel::PIN_ZONE,
+                        y,
+                        panel::PIN_ZONE,
+                        l.row_h,
+                    ),
+                    Command::TogglePin(clip.id),
+                );
+                s.nodes
+                    .iter_mut()
+                    .find(|(id, _)| *id == pin)
+                    .unwrap()
+                    .1
+                    .set_toggled(clip.pinned.into());
+                let more = self.row_id(clip.id, 2);
+                s.button(
+                    row,
+                    more,
+                    a(A::More),
+                    bounds(right - panel::OVF_ZONE, y, panel::OVF_ZONE, l.row_h),
+                    Command::More(clip.id),
+                );
+            }
+        }
+        if visible.is_empty() {
+            s.label(
+                NodeId(51),
+                i18n::t(
+                    lang,
+                    if !pet.st.clip_capture && pet.clips.is_empty() {
+                        Msg::PausedEmpty
+                    } else if pet.clips.is_empty() {
+                        Msg::PanelEmpty
+                    } else {
+                        Msg::PanelNoMatch
+                    },
+                ),
+                bounds(l.row_x, l.rows_y, l.row_w, l.row_h),
+            );
+        }
+        s.label(
+            NodeId(52),
+            &i18n::clip_count(lang, pet.clips.len(), pet.clips.pinned_count()),
+            bounds(l.row_x, l.footer_y, l.row_w, 15.0),
+        );
         s
     }
 }

@@ -451,59 +451,20 @@ fn main() {
         let mut panel = Panel::default();
         panel.toggle();
         panel.standalone = true;
-        for clip in store.visible("").iter().take(3) {
-            panel.queue.toggle(clip);
-        }
-        panel.queue_open = true;
-        for state in ["progress", "conflict", "completed", "target", "empty"] {
-            match state {
-                "progress" => {
-                    let id = panel.queue.next().unwrap().id;
-                    panel.queue.acknowledge(id, true);
-                }
-                "conflict" => panel.queue_conflict = true,
-                "completed" => {
-                    while let Some(id) = panel.queue.next().map(|entry| entry.id) {
-                        panel.queue.acknowledge(id, true);
-                    }
-                    panel.clear_queue_shortcut_conflict();
-                }
-                "target" => panel.queue_status = Some(clipcat::i18n::QueueText::Target),
-                _ => { panel.queue.clear(); panel.queue_status = None; },
-            }
-            let lt = panel.active_layout();
-            let mut pm = Pixmap::new(lt.canvas_w as u32, lt.canvas_h as u32).unwrap();
-            render::draw_panel(&mut pm, &PanelView { panel: &panel, store: &store, lang,
-                capture: true, hint: "", caret: false });
-            save(&pm, &dir, &format!("ordered-{state}-{}", lang.code()));
-        }
-        // Preserve the original history/queue examples with pending items.
-        for clip in store.visible("").iter().take(3) { panel.queue.toggle(clip); }
-        for open in [false, true] {
-            panel.queue_open = open;
-            let lt = panel.active_layout();
-            let mut pm = Pixmap::new(lt.canvas_w as u32, lt.canvas_h as u32).unwrap();
-            render::draw_panel(
-                &mut pm,
-                &PanelView {
-                    panel: &panel,
-                    store: &store,
-                    lang,
-                    capture: true,
-                    hint: "",
-                    caret: false,
-                },
-            );
-            save(
-                &pm,
-                &dir,
-                &format!(
-                    "ordered-{}-{}",
-                    if open { "queue" } else { "history" },
-                    lang.code()
-                ),
-            );
-        }
+        let layout = panel.active_layout();
+        let mut pm = Pixmap::new(layout.canvas_w as u32, layout.canvas_h as u32).unwrap();
+        render::draw_panel(
+            &mut pm,
+            &PanelView {
+                panel: &panel,
+                store: &store,
+                lang,
+                capture: true,
+                hint: "",
+                caret: false,
+            },
+        );
+        save(&pm, &dir, &format!("history-standalone-{}", lang.code()));
     }
 
     // Illustrated ragdoll: every motion frame, all pet sizes, and the persistent
