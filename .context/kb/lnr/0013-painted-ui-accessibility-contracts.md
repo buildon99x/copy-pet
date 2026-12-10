@@ -30,3 +30,21 @@ Image focus handoff must not sleep or pump sent messages inside a UI borrow.
 WM_NULL can respond while queued input is starved. Test an actual posted input
 acknowledgement too. Cancel a disabled/changed target; do not turn an invalidated
 destination into the ordinary no-destination copy fallback.
+
+On Windows, root-window UIA `SetFocus` can focus the native window without
+submitting the painted root's AccessKit Focus action. Exercise a visible own
+control's Focus or explicit Ctrl+F6 for contextual controls; an ordinary pointer
+fixture must use real hover/click so it does not silently enable semantic mode.
+Only closed-companion focus reveals its hidden toolbar: gallery/history focus
+must not leave a latent reveal flag after the modal closes.
+
+An explicit next-action button must not also carry the opposite policy's current
+`toggled` state. AccessKit Windows exposes a toggled Button through TogglePattern
+and can omit InvokePattern. Describe current capture policy on the parent row,
+keep enable/disable children as explicit Invoke buttons, and test the actual
+provider pattern. Bind their identities to source and intended direction; a clip
+ID can survive a duplicate copy from a different source.
+
+For modal settings, clearing semantic keyboard focus must not consume Escape
+before the modal handles Back/Close. Exercise real keyboard dispatch after AT
+Focus, not only `Pet::panel_nav(Esc)`, to catch backend-only differences.

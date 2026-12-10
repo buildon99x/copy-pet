@@ -27,6 +27,7 @@ fn request(id: NodeId, action: Action) -> ActionRequest {
 #[test]
 fn companion_controls_have_localized_actions_and_hide_closed_history() {
     let mut pet = pet();
+    pet.set_companion_keyboard_controls(true);
     pet.clips.add_copy("private synthetic clip".into(), None);
     let mut model = Model::new();
     let tree = model.update(&pet, Surface::Companion);
@@ -38,13 +39,444 @@ fn companion_controls_have_localized_actions_and_hide_closed_history() {
             == Some(Command::OpenGallery)
     );
     named(&tree, "Clipboard");
-    assert!(!tree
-        .nodes
-        .iter()
-        .any(|(_, n)| n.label().is_some_and(|s| s.contains("private synthetic"))));
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label().is_some_and(|s| s.contains("private synthetic")))
+    );
     assert_eq!(model.update(&pet, Surface::Flyout).nodes.len(), 1);
     pet.st.set_lang(Lang::Ko);
     named(&model.update(&pet, Surface::Companion), "고양이 선택");
+}
+
+#[test]
+fn idle_header_is_transparent_and_local_hover_or_keyboard_reveals_icons() {
+    let mut pet = pet();
+    pet.st.onboarded = true;
+    let (w, h) = pet.canvas_size();
+    let render = |pet: &Pet| {
+        let mut image = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+        pet.render(&mut image);
+        image
+    };
+    let (x, width) = crate::render::COMPANION_BUTTONS[0];
+    let cx = (x + width / 2.0) * pet.scale();
+    let cy = 21.0 * pet.scale();
+    assert!(!pet.companion_controls_visible());
+    assert!(pet.companion_action_at(cx, cy).is_none());
+    assert_eq!(render(&pet).pixel(cx as u32, cy as u32).unwrap().alpha(), 0);
+    pet.set_hover(true);
+    pet.set_cursor(cx, cy);
+    assert!(pet.companion_controls_visible());
+    assert!(pet.companion_action_at(cx, cy).is_some());
+    assert!(render(&pet).pixel(cx as u32, cy as u32).unwrap().alpha() > 0);
+    pet.set_hover(false);
+    pet.clear_cursor();
+    pet.set_companion_keyboard_controls(true);
+    assert!(pet.companion_controls_visible());
+    pet.set_companion_keyboard_controls(false);
+    assert!(!pet.companion_controls_visible());
+    assert!(pet.companion_action_at(cx, cy).is_none());
+}
+
+#[test]
+fn manager_is_modal_localized_and_preserves_history_and_stale_app_identity() {
+    for lang in [Lang::En, Lang::Ko] {
+        let mut pet = pet();
+        pet.st.set_lang(lang);
+        pet.clips
+            .add_copy("synthetic hidden history".into(), Some("editor".into()));
+        pet.open_panel();
+        let mut model = Model::new();
+        let history = model.update(&pet, Surface::Companion);
+        let (history_row, _) = named(&history, "synthetic hidden history");
+        let entry = named(&history, i18n::app_manager(lang, M::Title)).0;
+        assert_eq!(
+            model.action(&pet, Surface::Companion, &request(entry, Action::Click)),
+            Some(Command::OpenAppManager)
+        );
+        pet.set_app_capture("editor", false);
+        pet.open_app_manager();
+        let tree = model.update(&pet, Surface::Companion);
+        assert!(
+            model
+                .action(
+                    &pet,
+                    Surface::Companion,
+                    &request(history_row, Action::Click)
+                )
+                .is_none()
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("synthetic hidden history"))
+        );
+        let (toggle, action_node) = named(&tree, i18n::source_capture_action(lang, true));
+        assert_eq!(action_node.role(), Role::Button);
+        assert!(action_node.toggled().is_none(), "an explicit enable command is not the current toggle state");
+        let command = model
+            .action(&pet, Surface::Companion, &request(toggle, Action::Click))
+            .unwrap();
+        assert_eq!(
+            command,
+            Command::AppSetCapture {
+                source: "editor".into(),
+                enabled: true
+            }
+        );
+        pet.apply_accessibility_command(command);
+        assert!(!pet.st.excludes("editor"));
+        let tree = model.update(&pet, Surface::Companion);
+        let (_, action_node) = named(&tree, i18n::source_capture_action(lang, false));
+        assert_eq!(action_node.role(), Role::Button);
+        assert!(action_node.toggled().is_none());
+        let (_, row) = named(&tree, "editor");
+        assert!(row.description().unwrap().contains(i18n::app_manager(lang, M::Collect)));
+        let undo = named(&tree, i18n::app_manager(lang, M::Undo)).0;
+        pet.apply_accessibility_command(
+            model
+                .action(&pet, Surface::Companion, &request(undo, Action::Click))
+                .unwrap(),
+        );
+        assert!(pet.st.excludes("editor"));
+        assert_eq!(pet.clips.len(), 1);
+        pet.apply_accessibility_command(Command::Close);
+        assert!(
+            model
+                .action(&pet, Surface::Companion, &request(toggle, Action::Click))
+                .is_none()
+        );
+        assert_eq!(model.update(&pet, Surface::Flyout).nodes.len(), 1);
+    }
+}
+
+#[test]
+fn manager_unicode_selection_and_mode_instance_changes_revoke_old_editor_requests() {
+    let mut pet = pet();
+    pet.open_app_manager();
+    pet.app_manager_set_query("메모🙂장".into());
+    let mut model = Model::new();
+    let tree = model.update(&pet, Surface::Companion);
+    let editor = named(&tree, i18n::app_manager(Lang::En, M::Search)).0;
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(editor, Action::Focus))
+            .is_some()
+    );
+    assert!(model.select_all(&pet, Surface::Companion));
+    let cleared = model.backspace(&pet, Surface::Companion).unwrap();
+    assert_eq!(cleared, Command::SetSearch(String::new()));
+    pet.apply_accessibility_command(cleared);
+    let command = model
+        .text_input(&pet, Surface::Companion, "고양이")
+        .unwrap();
+    assert_eq!(command, Command::SetSearch("고양이".into()));
+    pet.apply_accessibility_command(command);
+    assert_eq!(pet.app_manager.as_ref().unwrap().query, "고양이");
+    let mut stale = request(editor, Action::SetValue);
+    stale.data = Some(ActionData::Value("stale".into()));
+    pet.app_manager_action(crate::app_manager::Action::Add);
+    assert!(model.action(&pet, Surface::Companion, &stale).is_none());
+    pet.apply_accessibility_command(Command::Close);
+    pet.open_app_manager();
+    assert!(model.action(&pet, Surface::Companion, &stale).is_none());
+}
+
+#[test]
+fn manager_scroll_and_picker_requests_only_act_on_current_visible_apps() {
+    let mut pet = pet();
+    for n in 0..18 {
+        pet.set_app_capture(&format!("app{n:02}"), false);
+    }
+    pet.open_app_manager();
+    let mut model = Model::new();
+    let first = model.update(&pet, Surface::Companion);
+    let (row, node) = first
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::ListBoxOption)
+        .unwrap();
+    let old_row = *row;
+    assert!(matches!(
+        model.action(&pet, Surface::Companion, &request(old_row, Action::Click)),
+        Some(Command::AppSelect(_))
+    ));
+    let old_toggle = *node.children().first().unwrap();
+    let mut scroll = request(NodeId(208), Action::SetValue);
+    scroll.data = Some(ActionData::NumericValue(12.0));
+    let command = model.action(&pet, Surface::Companion, &scroll).unwrap();
+    assert_eq!(command, Command::AppScrollTo { position: 12 });
+    pet.apply_accessibility_command(command);
+    assert_eq!(pet.app_manager.as_ref().unwrap().scroll, 12);
+    assert!(
+        model
+            .action(
+                &pet,
+                Surface::Companion,
+                &request(old_toggle, Action::Click)
+            )
+            .is_none()
+    );
+    pet.apply_accessibility_command(Command::AppPicker);
+    let token = pet.take_app_catalog_request().unwrap();
+    pet.receive_app_catalog(
+        token,
+        Ok(vec![crate::app_manager::CaptureApp {
+            source: "synthetic.running".into(),
+            name: "실행 중인 앱".into(),
+        }]),
+    );
+    let picker = model.update(&pet, Surface::Companion);
+    let (row, node) = named(&picker, "실행 중인 앱");
+    assert_eq!(
+        model.action(&pet, Surface::Companion, &request(row, Action::Click)),
+        Some(Command::AppSelect("synthetic.running".into()))
+    );
+    assert!(!pet.st.excludes("synthetic.running"));
+    let add = node.children()[0];
+    let command = model
+        .action(&pet, Surface::Companion, &request(add, Action::Click))
+        .unwrap();
+    assert_eq!(command, Command::AppChoose("synthetic.running".into()));
+    pet.apply_accessibility_command(command);
+    assert!(pet.st.excludes("synthetic.running"));
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(add, Action::Click))
+            .is_none()
+    );
+}
+
+#[test]
+fn manager_selection_overlay_reuses_one_density_raster_and_tracks_unicode_caret() {
+    let mut pet = pet();
+    pet.open_app_manager();
+    pet.app_manager_set_query("메모장🙂검색".into());
+    let mut model = Model::new();
+    assert!(model.select_all(&pet, Surface::Companion));
+    let (w, h) = pet.canvas_size();
+    let mut image = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+    model.draw_editor_selection(&pet, Surface::Companion, &mut image, 1.0);
+    let builds = model.snapshot_builds;
+    let rasters = model.overlay_rasters;
+    let (_, Some(overlay)) = model.editor_overlay.as_ref().unwrap() else {
+        panic!("manager editor overlay missing");
+    };
+    let selected = overlay.selected.unwrap();
+    assert!(selected.w > 0.0);
+    assert!(
+        selected.x >= overlay.viewport.x
+            && selected.x + selected.w <= overlay.viewport.x + overlay.viewport.w
+    );
+    assert!(
+        overlay.caret.x >= overlay.viewport.x
+            && overlay.caret.x + overlay.caret.w <= overlay.viewport.x + overlay.viewport.w
+    );
+    for _ in 0..8 {
+        pet.advance();
+        model.draw_editor_selection(&pet, Surface::Companion, &mut image, 1.0);
+    }
+    assert_eq!(
+        (model.snapshot_builds, model.overlay_rasters),
+        (builds, rasters)
+    );
+    assert_eq!(
+        model.editor_key(&pet, Surface::Companion, NavKey::Left, false),
+        (true, Some(Command::Focus))
+    );
+    assert_eq!(
+        model.text_input(&pet, Surface::Companion, "냥"),
+        Some(Command::SetSearch("냥메모장🙂검색".into()))
+    );
+}
+
+#[test]
+fn capture_action_identity_keeps_old_requests_from_reversing_the_policy() {
+    for manager in [false, true] {
+        let mut pet = pet();
+        pet.clips.add_copy("synthetic policy identity".into(), Some("editor".into()));
+        let clip = pet.clips.by_index(0).unwrap().id;
+        pet.open_panel();
+        pet.panel.expanded = Some(clip);
+        if manager { pet.open_app_manager(); }
+        let mut model = Model::new();
+        let old = named(&model.update(&pet, Surface::Companion),
+            i18n::source_capture_action(Lang::En, false)).0;
+        let command = model.action(&pet, Surface::Companion, &request(old, Action::Click)).unwrap();
+        pet.apply_accessibility_command(command);
+        assert!(pet.st.excludes("editor"));
+        assert!(model.action(&pet, Surface::Companion, &request(old, Action::Click)).is_none(),
+            "the old explicit disable action must not become an enable action");
+        let current = named(&model.update(&pet, Surface::Companion),
+            i18n::source_capture_action(Lang::En, true)).0;
+        assert_ne!(old, current);
+        // A separate input route can change the policy before this request arrives.
+        pet.set_app_capture("editor", true);
+        assert!(model.action(&pet, Surface::Companion, &request(current, Action::Click)).is_none());
+        assert!(!pet.st.excludes("editor"));
+    }
+}
+
+#[test]
+fn history_capture_action_is_bound_to_the_original_source_even_when_clip_id_survives() {
+    let mut pet = pet();
+    pet.clips.add_copy("same synthetic content".into(), Some("editor-a".into()));
+    let clip = pet.clips.by_index(0).unwrap().id;
+    pet.open_panel();
+    pet.panel.expanded = Some(clip);
+    let mut model = Model::new();
+    let old = named(&model.update(&pet, Surface::Companion),
+        i18n::source_capture_action(Lang::En, false)).0;
+    let saved_command = model.action(&pet, Surface::Companion, &request(old, Action::Click)).unwrap();
+    pet.clips.add_copy("same synthetic content".into(), Some("editor-b".into()));
+    assert_eq!(pet.clips.by_index(0).unwrap().id, clip);
+    assert!(model.action(&pet, Surface::Companion, &request(old, Action::Click)).is_none(),
+        "a delayed source action must not follow a surviving clip ID to another app");
+    pet.apply_accessibility_command(saved_command);
+    assert!(!pet.st.excludes("editor-a") && !pet.st.excludes("editor-b"));
+}
+
+#[test]
+fn history_capture_actions_require_known_source_and_stale_undo_cannot_target_another_app() {
+    let mut pet = pet();
+    pet.clips
+        .add_copy("synthetic known clip".into(), Some("editor".into()));
+    let known = pet.clips.by_index(0).unwrap().id;
+    pet.clips.add_copy("synthetic unknown clip".into(), None);
+    let unknown = pet.clips.by_index(0).unwrap().id;
+    pet.open_panel();
+    pet.panel.expanded = Some(known);
+    let mut model = Model::new();
+    let tree = model.update(&pet, Surface::Companion);
+    let action = named(&tree, i18n::source_capture_action(Lang::En, false)).0;
+    assert_eq!(
+        model.action(&pet, Surface::Companion, &request(action, Action::Click)),
+        Some(Command::SetSourceCapture(known, "editor".into(), false))
+    );
+    pet.panel.expanded = Some(unknown);
+    let tree = model.update(&pet, Surface::Companion);
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(i18n::source_capture_action(Lang::En, false)))
+    );
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(action, Action::Click))
+            .is_none()
+    );
+    pet.set_app_capture("editor", false);
+    let old = named(
+        &model.update(&pet, Surface::Companion),
+        i18n::app_manager(Lang::En, M::Undo),
+    )
+    .0;
+    pet.set_app_capture("browser", false);
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(old, Action::Click))
+            .is_none()
+    );
+    let current = named(
+        &model.update(&pet, Surface::Companion),
+        i18n::app_manager(Lang::En, M::Undo),
+    )
+    .0;
+    assert_ne!(current, old);
+    let command = model
+        .action(&pet, Surface::Companion, &request(current, Action::Click))
+        .unwrap();
+    pet.apply_accessibility_command(command);
+    assert!(!pet.st.excludes("browser"));
+    assert!(pet.st.excludes("editor"));
+    assert_eq!(pet.clips.len(), 2);
+}
+
+#[test]
+fn picker_app_ids_remain_stable_while_live_and_are_never_reused_after_catalog_removal() {
+    let mut pet = pet();
+    pet.open_app_manager();
+    pet.apply_accessibility_command(Command::AppPicker);
+    let token = pet.take_app_catalog_request().unwrap();
+    let app = crate::app_manager::CaptureApp {
+        source: "synthetic.editor".into(),
+        name: "Synthetic Editor".into(),
+    };
+    pet.receive_app_catalog(token, Ok(vec![app.clone()]));
+    let mut model = Model::new();
+    let id = named(&model.update(&pet, Surface::Companion), "Synthetic Editor").0;
+    assert_eq!(
+        named(&model.update(&pet, Surface::Companion), "Synthetic Editor").0,
+        id
+    );
+    pet.apply_accessibility_command(Command::AppRefresh);
+    let token = pet.take_app_catalog_request().unwrap();
+    pet.receive_app_catalog(token, Ok(Vec::new()));
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(id, Action::Click))
+            .is_none()
+    );
+    assert!(model.app_ids.is_empty());
+    pet.apply_accessibility_command(Command::AppRefresh);
+    let token = pet.take_app_catalog_request().unwrap();
+    pet.receive_app_catalog(token, Ok(vec![app]));
+    let replacement = named(&model.update(&pet, Surface::Companion), "Synthetic Editor").0;
+    assert_ne!(id, replacement);
+    assert_eq!(model.app_ids.len(), 2);
+}
+
+#[test]
+fn hidden_companion_icons_reject_stale_actions_until_explicit_focus_reveals_them() {
+    let mut pet = pet();
+    let mut model = Model::new();
+    let idle = model.update(&pet, Surface::Companion);
+    assert!(
+        !idle
+            .nodes
+            .iter()
+            .any(|(id, _)| [NodeId(2), NodeId(3)].contains(id))
+    );
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(NodeId(2), Action::Click))
+            .is_none()
+    );
+    assert_eq!(
+        model.action(&pet, Surface::Companion, &request(ROOT, Action::Focus)),
+        Some(Command::Focus)
+    );
+    pet.set_companion_keyboard_controls(true);
+    let visible = model.update(&pet, Surface::Companion);
+    let (id, node) = named(&visible, "Choose cat");
+    let (x, w) = crate::render::COMPANION_BUTTONS[0];
+    assert_eq!(
+        node.bounds(),
+        Some(bounds(
+            x * pet.scale(),
+            6.0 * pet.scale(),
+            w * pet.scale(),
+            30.0 * pet.scale()
+        ))
+    );
+    assert_eq!(
+        model.action(&pet, Surface::Companion, &request(id, Action::Click)),
+        Some(Command::OpenGallery)
+    );
+    pet.set_companion_keyboard_controls(false);
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(id, Action::Click))
+            .is_none()
+    );
+    model.update(&pet, Surface::Companion);
+    assert!(model.update_if_changed(&pet, Surface::Companion).is_none());
+    pet.advance();
+    assert!(model.update_if_changed(&pet, Surface::Companion).is_none());
 }
 
 #[test]
@@ -82,14 +514,18 @@ fn history_row_ids_survive_reordering_and_reject_deleted_or_filtered_actions() {
         node_id
     );
     pet.panel.query = "second".into();
-    assert!(model
-        .action(&pet, Surface::Companion, &request(node_id, Action::Click))
-        .is_none());
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(node_id, Action::Click))
+            .is_none()
+    );
     pet.panel.query.clear();
     pet.clips.delete(clip_id);
-    assert!(model
-        .action(&pet, Surface::Companion, &request(node_id, Action::Click))
-        .is_none());
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(node_id, Action::Click))
+            .is_none()
+    );
 }
 
 #[test]
@@ -110,10 +546,12 @@ fn gallery_exposes_twelve_choices_modes_and_apply_without_history() {
     }
     named(&tree, "Choose this cat");
     named(&tree, "Close");
-    assert!(!tree
-        .nodes
-        .iter()
-        .any(|(_, n)| n.label().is_some_and(|s| s.contains("hidden synthetic"))));
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label().is_some_and(|s| s.contains("hidden synthetic")))
+    );
 }
 
 #[test]
@@ -131,9 +569,10 @@ fn history_announcements_are_bounded_quiet_and_only_include_rendered_rows() {
         .filter(|(_, n)| n.role() == Role::ListBoxOption)
         .collect();
     assert_eq!(rows.len(), pet.panel.active_layout().rows);
-    assert!(rows
-        .iter()
-        .all(|(_, n)| n.label().unwrap().chars().count() <= 241));
+    assert!(
+        rows.iter()
+            .all(|(_, n)| n.label().unwrap().chars().count() <= 241)
+    );
     assert!(tree.nodes.iter().all(|(_, n)| n.live().is_none()));
     let labels = tree
         .nodes
@@ -143,16 +582,20 @@ fn history_announcements_are_bounded_quiet_and_only_include_rendered_rows() {
         .join("|");
     assert!(!labels.contains("synthetic 0 "));
     pet.open_flyout();
-    assert!(Model::new()
-        .update(&pet, Surface::Companion)
-        .nodes
-        .iter()
-        .all(|(_, n)| n.role() != Role::ListBoxOption));
-    assert!(Model::new()
-        .update(&pet, Surface::Flyout)
-        .nodes
-        .iter()
-        .any(|(_, n)| n.role() == Role::ListBoxOption));
+    assert!(
+        Model::new()
+            .update(&pet, Surface::Companion)
+            .nodes
+            .iter()
+            .all(|(_, n)| n.role() != Role::ListBoxOption)
+    );
+    assert!(
+        Model::new()
+            .update(&pet, Surface::Flyout)
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::ListBoxOption)
+    );
 }
 
 #[test]
@@ -192,22 +635,25 @@ fn history_has_no_retired_queue_actions_or_footer_buttons_in_either_language() {
             let mut model = Model::new();
             let tree = model.update(&pet, surface);
             let layout = pet.panel.active_layout();
-            assert!(tree
-                .nodes
-                .iter()
-                .any(|(_, node)| node.role() == Role::SearchInput));
-            assert!(tree
-                .nodes
-                .iter()
-                .any(|(_, node)| node.role() == Role::ListBoxOption));
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == Role::SearchInput)
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == Role::ListBoxOption)
+            );
             assert!(
                 tree.nodes
                     .iter()
                     .filter(|(_, node)| node
                         .bounds()
                         .is_some_and(|bounds| bounds.y0 >= layout.footer_y as f64))
-                    .all(|(_, node)| !node.supports_action(Action::Click)),
-                "the history footer exposes count information only"
+                    .filter(|(_, node)| node.supports_action(Action::Click))
+                    .all(|(id, _)| *id == NodeId(200)),
+                "the history footer exposes only the intentional app-management entry"
             );
             for text in tree
                 .nodes
@@ -215,14 +661,18 @@ fn history_has_no_retired_queue_actions_or_footer_buttons_in_either_language() {
                 .flat_map(|(_, node)| [node.label(), node.value(), node.description()])
                 .flatten()
             {
-                assert!(!["Queue", "대기열", "Add/remove", "추가/제거"]
-                    .iter()
-                    .any(|retired| text.contains(retired)));
+                assert!(
+                    !["Queue", "대기열", "Add/remove", "추가/제거"]
+                        .iter()
+                        .any(|retired| text.contains(retired))
+                );
             }
             for old_id in 70..=78 {
-                assert!(model
-                    .action(&pet, surface, &request(NodeId(old_id), Action::Click))
-                    .is_none());
+                assert!(
+                    model
+                        .action(&pet, surface, &request(NodeId(old_id), Action::Click))
+                        .is_none()
+                );
             }
             let mut old_scroll = request(NodeId(64), Action::SetValue);
             old_scroll.data = Some(ActionData::NumericValue(1.0));
@@ -240,14 +690,15 @@ fn history_has_no_retired_queue_actions_or_footer_buttons_in_either_language() {
             }
             let pixel = pm
                 .pixel(
-                    (layout.row_x + layout.row_w * 0.85) as u32,
-                    (layout.footer_y + 1.0) as u32,
+                    (pet.panel.app_manager_bounds().x + pet.panel.app_manager_bounds().w - 2.0)
+                        as u32,
+                    (layout.footer_y + 7.0) as u32,
                 )
                 .unwrap();
             assert_eq!(
                 (pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()),
-                (250, 248, 244, 255),
-                "the former queue-button area is ordinary card background"
+                (237, 228, 212, 255),
+                "the compact app-management entry replaces retired controls"
             );
         }
     }
@@ -271,13 +722,17 @@ fn row_actions_match_visible_expansion_and_image_capabilities() {
     for label in ["Paste as plain text", "Edit tags", "Delete clip"] {
         named(&tree, label);
     }
-    assert!(!tree
-        .nodes
-        .iter()
-        .any(|(_, n)| n.label() == Some("More actions")));
-    assert!(model
-        .action(&pet, Surface::Companion, &request(more, Action::Click))
-        .is_none());
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("More actions"))
+    );
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(more, Action::Click))
+            .is_none()
+    );
     pet.panel.tag_edit = Some((id, "synthetic, 태그".into()));
     let tree = model.update(&pet, Surface::Companion);
     let (_, editor) = tree
@@ -379,16 +834,19 @@ fn image_row_never_exposes_paste_plain_and_its_ocr_text_stays_private() {
     named(&tree, "Image 2 × 3");
     named(&tree, "Copy clip");
     named(&tree, "Delete clip");
-    assert!(!tree
-        .nodes
-        .iter()
-        .any(|(_, node)| node.label() == Some("Paste as plain text")));
-    assert!(!tree.nodes.iter().any(|(_, node)| node
-        .label()
-        .is_some_and(|label| label.contains("recognized private"))
-        || node
-            .value()
-            .is_some_and(|value| value.contains("recognized private"))));
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Paste as plain text"))
+    );
+    assert!(!tree.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.contains("recognized private"))
+            || node
+                .value()
+                .is_some_and(|value| value.contains("recognized private"))
+    }));
 }
 
 #[test]
@@ -401,9 +859,10 @@ fn manually_requested_status_is_discoverable_without_clipboard_live_announcement
     let (_, node) = named(&tree, "synthetic preparation complete");
     assert_eq!(node.role(), Role::Status);
     assert_eq!(node.live(), Some(accesskit::Live::Polite));
-    assert!(!tree.nodes.iter().any(|(_, node)| node
-        .label()
-        .is_some_and(|label| label.contains("private copied"))));
+    assert!(!tree.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.contains("private copied"))
+    }));
 }
 
 #[test]
@@ -591,15 +1050,18 @@ fn hidden_companion_revokes_existing_panel_copy_and_editor_actions() {
     value.data = Some(ActionData::Value("stale hidden draft".into()));
     pet.st.window_level = 2;
     assert_eq!(model.update(&pet, Surface::Companion).nodes.len(), 1);
-    assert!(model
-        .action(&pet, Surface::Companion, &request(copy, Action::Click))
-        .is_none());
+    assert!(
+        model
+            .action(&pet, Surface::Companion, &request(copy, Action::Click))
+            .is_none()
+    );
     assert!(model.action(&pet, Surface::Companion, &value).is_none());
 }
 
 #[test]
 fn keyboard_mode_reconciles_new_search_focus_and_resets_after_surface_closes() {
     let mut pet = pet();
+    pet.set_companion_keyboard_controls(true);
     let mut model = Model::new();
     model.update(&pet, Surface::Companion);
     model.move_focus(&pet, Surface::Companion, false);
@@ -679,6 +1141,7 @@ fn history_scrollbar_exposes_numeric_range_to_reach_rows_beyond_the_viewport() {
 #[test]
 fn animated_paints_reuse_focus_bounds_until_visible_geometry_changes() {
     let mut pet = pet();
+    pet.set_companion_keyboard_controls(true);
     let mut model = Model::new();
     model.move_focus(&pet, Surface::Companion, false);
     let initial = model.focused_bounds(&pet, Surface::Companion).unwrap();
@@ -794,9 +1257,11 @@ fn ordinary_pointer_input_does_not_activate_semantic_keyboard_mode() {
         .unwrap();
     model.pointer_focus(&pet, Surface::Companion, search.x0 + 3.0, search.y0 + 3.0);
     assert!(!model.has_focus());
-    assert!(model
-        .text_input(&pet, Surface::Companion, "synthetic typed")
-        .is_none());
+    assert!(
+        model
+            .text_input(&pet, Surface::Companion, "synthetic typed")
+            .is_none()
+    );
 }
 
 #[test]
@@ -883,17 +1348,21 @@ fn ordinary_editor_selection_clears_on_other_pointer_control_and_context_close()
     assert!(pet.panel.clear_armed);
     assert!(!model.editor_focused(&pet, Surface::Companion));
     assert!(!model.has_focus());
-    assert!(model
-        .text_input(&pet, Surface::Companion, "synthetic replacement")
-        .is_none());
+    assert!(
+        model
+            .text_input(&pet, Surface::Companion, "synthetic replacement")
+            .is_none()
+    );
     assert!(model.select_all(&pet, Surface::Companion));
     pet.apply_accessibility_command(Command::Close);
     model.sync_focus(&pet, Surface::Companion);
     pet.open_panel();
     assert!(!model.editor_focused(&pet, Surface::Companion));
-    assert!(model
-        .text_input(&pet, Surface::Companion, "synthetic replacement")
-        .is_none());
+    assert!(
+        model
+            .text_input(&pet, Surface::Companion, "synthetic replacement")
+            .is_none()
+    );
 }
 
 fn selection_pixels(pm: &tiny_skia::Pixmap) -> Vec<(u32, u32)> {

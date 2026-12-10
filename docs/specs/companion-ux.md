@@ -1,4 +1,4 @@
-# Companion-first UX — 2026-12-01
+# Companion-first UX — updated 2026-12-11
 
 The primary audience chosen by the owner is desktop-cat companionship. The
 clipboard is a useful secondary memory, not a productivity dashboard. Keep the
@@ -7,9 +7,11 @@ offline artwork and no activity/input monitoring. Preserve existing worktree edi
 
 ## Implemented direction
 
-- Stable, labeled Choose cat / Clipboard buttons in the unused space above the
-  cat; opening either never counts as affection. Use the same geometry for drawing
-  and hit testing, all existing cat scales, both backends and existing focus rules.
+- Local hover reveals cat-face and clipboard icon controls in the space above
+  the cat. Tooltips name them; explicit keyboard/assistive focus can reveal them
+  without a pointer. Hidden controls do not hit-test or accept stale actions.
+  Opening either never counts as affection. Share drawing/hit/focus geometry at
+  all cat scales and keep the idle companion free of permanent entry labels.
 - First-use guidance explains click to pet and drag to move. Tooltips/toasts and
   copy decorations must not cover the two primary entry buttons. No idle motion,
   notification schedule, attention tracking, reward counter or new network feature.

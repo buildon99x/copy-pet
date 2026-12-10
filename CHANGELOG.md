@@ -21,8 +21,9 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 - Respect Num Lock navigation keys in portable panels while keeping numeric input available.
 
 ### Added
+- Manage app copy capture with explicit switches, add running apps without copying first, and change a source's capture directly from a history row.
 - Use screen readers to browse the companion, cat gallery, clipboard history and tags. Ctrl+F6 starts control navigation with Tab and Shift+Tab, with a visible focus outline.
-- Open cat selection and clipboard history from labeled buttons on the companion, and preview each cat's quiet petting response before choosing.
+- Hover over the companion to reveal cat-selection and clipboard icons with tooltips; keyboard and screen-reader navigation retain access. Preview each cat's quiet petting response before choosing.
 - Recognize text in a selected Windows clipboard image locally, search its words, preview the result, or copy the extracted text.
 - Exclude future clipboard captures by application and automatically remove unpinned clips after 1, 7 or 30 days. Windows and macOS also skip supported confidential clipboard markers.
 

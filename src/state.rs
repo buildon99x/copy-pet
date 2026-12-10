@@ -19,7 +19,7 @@ pub struct Persist {
     // settings
     #[serde(deserialize_with = "deserialize_cat_kind")]
     pub cat_kind: String, // stable character ID; old accessory fields are ignored
-    pub sound_mode: u8,   // 0 off, 1 events only
+    pub sound_mode: u8, // 0 off, 1 events only
     pub locked: bool,
     /// Window stacking: 0 = always on top (default), 1 = normal (can go behind
     /// other windows), 2 = hidden (restored from the tray or the panel hotkey).
@@ -33,6 +33,9 @@ pub struct Persist {
     pub retention_days: u16,
     /// Application names excluded from future capture.
     pub excluded_sources: Vec<String>,
+    /// Explicitly managed source identity/display names; never OS paths or titles.
+    #[serde(default, deserialize_with = "deserialize_managed_apps")]
+    pub managed_apps: Vec<crate::app_manager::CaptureApp>,
     /// Global panel hotkey spec, e.g. "win+shift+v" (see [`crate::hotkey`]).
     /// Editable in state.json; invalid values reset to the default on load.
     pub hotkey: String,
@@ -65,9 +68,29 @@ pub struct Persist {
 }
 
 // A malformed new preference must not invalidate legacy settings.
-fn deserialize_cat_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+fn deserialize_cat_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(crate::cat::CatKind::from_id(value.as_str().unwrap_or("ragdoll")).id().into())
+    Ok(
+        crate::cat::CatKind::from_id(value.as_str().unwrap_or("ragdoll"))
+            .id()
+            .into(),
+    )
+}
+fn deserialize_managed_apps<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<crate::app_manager::CaptureApp>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|app| {
+            serde_json::from_value::<crate::app_manager::CaptureApp>(app.clone()).ok()
+        })
+        .filter_map(crate::app_manager::CaptureApp::sanitized)
+        .collect())
 }
 
 impl Default for Persist {
@@ -85,6 +108,7 @@ impl Default for Persist {
             clip_capture: true,
             retention_days: 0,
             excluded_sources: Vec::new(),
+            managed_apps: Vec::new(),
             hotkey: crate::hotkey::DEFAULT.to_string(),
             hotkey_version: 1,
             auto_update: true,
@@ -126,7 +150,9 @@ fn dir_named(name: &str) -> Option<PathBuf> {
 }
 
 fn config_override() -> Option<PathBuf> {
-    std::env::var_os("CLIPCAT_CONFIG_DIR").filter(|path| !path.is_empty()).map(PathBuf::from)
+    std::env::var_os("CLIPCAT_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn config_dir() -> Option<PathBuf> {
@@ -160,7 +186,9 @@ fn state_file() -> Option<PathBuf> {
 /// One-time migration of a pre-2.0 "DeskCat" config dir: copies the files
 /// into the ClipCat dir if the new one doesn't exist yet.
 fn migrate_legacy_dir() {
-    if config_override().is_some() { return; }
+    if config_override().is_some() {
+        return;
+    }
     let (Some(old), Some(new)) = (dir_named("DeskCat"), config_dir()) else {
         return;
     };
@@ -208,18 +236,51 @@ impl Persist {
         }
         // hand-edited or corrupt panel geometry must never produce an
         // absurd or NaN layout
-        (st.panel_w, st.panel_h, st.panel_off_x, st.panel_off_y) = crate::panel::clamp_geometry(
-            st.panel_w,
-            st.panel_h,
-            st.panel_off_x,
-            st.panel_off_y,
-        );
+        (st.panel_w, st.panel_h, st.panel_off_x, st.panel_off_y) =
+            crate::panel::clamp_geometry(st.panel_w, st.panel_h, st.panel_off_x, st.panel_off_y);
         st.clamp_settings();
         st
     }
 
     pub fn excludes(&self, source: &str) -> bool {
-        self.excluded_sources.iter().any(|name| crate::clipboard::eq_ci(name, source))
+        self.excluded_sources
+            .iter()
+            .any(|name| crate::clipboard::eq_ci(name, source))
+    }
+    /// Convenience metadata is bounded independently from authoritative policy.
+    pub(crate) fn normalize_managed_apps(&mut self) {
+        let apps = std::mem::take(&mut self.managed_apps);
+        for app in apps
+            .into_iter()
+            .filter_map(crate::app_manager::CaptureApp::sanitized)
+        {
+            self.remember_app(app);
+        }
+    }
+    pub(crate) fn remember_app(&mut self, app: crate::app_manager::CaptureApp) -> bool {
+        let Some(app) = app.sanitized() else {
+            return false;
+        };
+        if let Some(existing) = self
+            .managed_apps
+            .iter_mut()
+            .find(|old| crate::clipboard::eq_ci(&old.source, &app.source))
+        {
+            *existing = app;
+            return true;
+        }
+        if self.managed_apps.len() >= crate::app_manager::MAX_METADATA {
+            let Some(index) = self
+                .managed_apps
+                .iter()
+                .position(|old| !self.excludes(&old.source))
+            else {
+                return false;
+            };
+            self.managed_apps.remove(index);
+        }
+        self.managed_apps.push(app);
+        true
     }
 
     /// Hardens the scalar settings against a hand-edited/corrupt state.json.
@@ -229,13 +290,18 @@ impl Persist {
     /// defensive, so this only self-heals what the menus display — valid data
     /// is untouched. Mirrors the geometry/hotkey hardening in `load`.
     fn clamp_settings(&mut self) {
-        if ![0, 1, 7, 30].contains(&self.retention_days) { self.retention_days = 0; }
+        if ![0, 1, 7, 30].contains(&self.retention_days) {
+            self.retention_days = 0;
+        }
         for source in std::mem::take(&mut self.excluded_sources) {
-            if self.excluded_sources.len() >= 128 { break; }
+            if self.excluded_sources.len() >= 128 {
+                break;
+            }
             if !source.is_empty() && source.len() <= 1024 && !self.excludes(&source) {
                 self.excluded_sources.push(source);
             }
         }
+        self.normalize_managed_apps();
         self.scale_idx = self.scale_idx.min(crate::pet::SCALES.len() - 1);
         self.sound_mode = self.sound_mode.min(1);
         self.panel_view = self.panel_view.min(1);
@@ -263,7 +329,6 @@ impl Persist {
     pub fn set_lang(&mut self, lang: Lang) {
         self.lang = lang.code().to_string();
     }
-
 }
 
 /// Default UI language from the OS (Korean locale -> Korean, else English).
@@ -285,7 +350,11 @@ pub fn detect_lang() -> Lang {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(v) = std::env::var(var) {
             if !v.is_empty() {
-                return if v.starts_with("ko") { Lang::Ko } else { Lang::En };
+                return if v.starts_with("ko") {
+                    Lang::Ko
+                } else {
+                    Lang::En
+                };
             }
         }
     }
@@ -295,6 +364,50 @@ pub fn detect_lang() -> Lang {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_managed_metadata_preserves_legacy_policy_and_language() {
+        for value in [
+            r#"true"#,
+            r#"[{"source":7},{"source":"ok","name":"Editor"}]"#,
+        ] {
+            let mut st: Persist = serde_json::from_str(&format!(
+                r#"{{"lang":"ko","excluded_sources":[" Legacy App "],"managed_apps":{value}}}"#
+            ))
+            .unwrap();
+            st.clamp_settings();
+            assert_eq!(st.lang, "ko");
+            assert!(st.excludes(" legacy app "));
+        }
+    }
+    #[test]
+    fn managed_metadata_cap_evicts_only_enabled_convenience_rows() {
+        use crate::app_manager::CaptureApp;
+        let mut st = Persist::default();
+        st.excluded_sources = (0..128).map(|n| format!("blocked{n}")).collect();
+        for n in 0..128 {
+            assert!(st.remember_app(CaptureApp {
+                source: format!("blocked{n}"),
+                name: format!("Blocked {n}")
+            }));
+        }
+        for n in 0..128 {
+            assert!(st.remember_app(CaptureApp {
+                source: format!("enabled{n}"),
+                name: format!("Enabled {n}")
+            }));
+        }
+        let policy = st.excluded_sources.clone();
+        assert!(st.remember_app(CaptureApp {
+            source: "new".into(),
+            name: "New".into()
+        }));
+        assert_eq!(st.managed_apps.len(), 256);
+        assert_eq!(st.excluded_sources, policy);
+        assert!(st
+            .excluded_sources
+            .iter()
+            .all(|key| st.managed_apps.iter().any(|app| &app.source == key)));
+    }
 
     #[test]
     fn mac_hotkey_migrates_old_default_only_once() {
@@ -306,7 +419,10 @@ mod tests {
         let saved = serde_json::to_string(&st).unwrap();
         let mut st: Persist = serde_json::from_str(&saved).unwrap();
         st.migrate_hotkey(true);
-        assert_eq!(st.hotkey, "win+shift+v", "later intentional choice survives");
+        assert_eq!(
+            st.hotkey, "win+shift+v",
+            "later intentional choice survives"
+        );
         let mut st: Persist = serde_json::from_str(r#"{"hotkey":"ctrl+alt+k"}"#).unwrap();
         st.migrate_hotkey(true);
         assert_eq!(st.hotkey, "ctrl+alt+k");
@@ -321,8 +437,22 @@ mod tests {
         let legacy = r#"{"total_keys":42,"total_clicks":12,"total_copies":9,"total_xp":279,"today":"2026-01-01","keys_today":3,"clicks_today":2,"copies_today":1,"active_min_today":5,"bubble_pinned":true,"cat_kind":"british-shorthair","locked":true,"clip_capture":false,"hotkey":"ctrl+shift+b","panel_w":420}"#;
         let state: Persist = serde_json::from_str(legacy).unwrap();
         let saved = serde_json::to_value(&state).unwrap();
-        for key in ["total_keys", "total_clicks", "total_copies", "total_xp", "today", "keys_today", "clicks_today", "copies_today", "active_min_today", "bubble_pinned"] {
-            assert!(saved.get(key).is_none(), "legacy field {key} must not be saved");
+        for key in [
+            "total_keys",
+            "total_clicks",
+            "total_copies",
+            "total_xp",
+            "today",
+            "keys_today",
+            "clicks_today",
+            "copies_today",
+            "active_min_today",
+            "bubble_pinned",
+        ] {
+            assert!(
+                saved.get(key).is_none(),
+                "legacy field {key} must not be saved"
+            );
         }
         assert_eq!(saved["cat_kind"], "british-shorthair");
         assert_eq!(saved["locked"], true);
@@ -346,7 +476,11 @@ mod tests {
         assert!(st.auto_update, "update check defaults on");
         assert!(st.panel_autoclose, "panel closes after copy by default");
         assert_eq!(st.panel_view, 1, "panel opens in card view by default");
-        assert_eq!(st.panel_w, crate::panel::DEFAULT_W, "panel size defaults in");
+        assert_eq!(
+            st.panel_w,
+            crate::panel::DEFAULT_W,
+            "panel size defaults in"
+        );
         assert_eq!(
             (st.panel_off_x, st.panel_off_y),
             crate::panel::DEFAULT_OFF,
@@ -369,8 +503,11 @@ mod tests {
 
     #[test]
     fn malformed_cat_setting_does_not_discard_existing_settings() {
-        let st: Persist=serde_json::from_str(r#"{"cat_kind":42,"total_xp":9001,"total_keys":123,"locked":true,"lang":"ko"}"#).expect("only the invalid character preference falls back");
-        assert_eq!(st.cat_kind,"ragdoll");
+        let st: Persist = serde_json::from_str(
+            r#"{"cat_kind":42,"total_xp":9001,"total_keys":123,"locked":true,"lang":"ko"}"#,
+        )
+        .expect("only the invalid character preference falls back");
+        assert_eq!(st.cat_kind, "ragdoll");
         assert!(st.locked);
         assert_eq!(st.lang, "ko");
     }

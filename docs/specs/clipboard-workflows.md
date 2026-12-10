@@ -11,8 +11,11 @@ native is the primary product. English/Korean strings belong in i18n.rs.
 
 ## 1. Capture privacy
 
-Provide a usable settings/menu path to exclude sources observed in clipboard
-history and restore excluded sources. Reject excluded copies before storing them
+Provide an always-visible app-management entry with explicit capture switches,
+searchable running-app selection without a first copy, and a history overflow
+source action. Keep existing exclusions and a bounded set of explicitly chosen
+app names across restarts. Discover identities only on Add/Refresh off-thread;
+never read external window titles or values. Reject excluded copies before storing them
 or triggering cat feedback. Match source names case-insensitively; identify this
 as application-level exclusion, not website/password-field detection. Read the
 source application's identity at the clipboard event, never titles or contents.
@@ -36,8 +39,8 @@ name. X11 uses the selection owner's WM_CLASS when available. Unknown sources
 remain eligible. macOS and Windows use clipboard change numbers to acknowledge
 a self-write. X11 uses the selection-owner window when the X server can verify
 its process ID through XRes. Without that identity a self-write may appear as
-a new copy. The portable shortcuts with the panel closed are `]` to cycle
-sources, `E` to toggle exclusion and `R` to cycle retention. Seconds since the
+a new copy. The portable shortcuts with the panel closed are `E` to open app
+management and `R` to cycle retention. Seconds since the
 last copy determine expiry; periodic cleanup runs once per minute.
 
 ## 2. Clipboard panel shortcut

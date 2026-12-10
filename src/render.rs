@@ -16,8 +16,8 @@ use tiny_skia::{
 pub const CANVAS_W: f32 = 240.0;
 pub const CANVAS_H: f32 = 256.0;
 
-/// Stable labeled controls use the cat's existing clear top margin.
-pub const COMPANION_BUTTONS: [(f32, f32); 2] = [(8.0, 106.0), (122.0, 110.0)];
+/// Hover controls use the cat's existing clear top margin, outside its silhouette.
+pub const COMPANION_BUTTONS: [(f32, f32); 2] = [(8.0, 30.0), (202.0, 30.0)];
 pub fn companion_button_at(x: f32, y: f32) -> Option<usize> {
     if !(6.0..36.0).contains(&y) { return None; }
     COMPANION_BUTTONS.iter().position(|(left, width)| (*left..left+width).contains(&x))
@@ -346,9 +346,32 @@ fn draw_scene(pm: &mut Pixmap, sc: &Scene, scale: f32, density: f32) {
                 (224, 232, 238, 255)
             } else if index == 0 { (250, 240, 222, 255) } else { (237, 243, 249, 255) });
             cv.stroke(&button, fade(OUTLINE, 0.65), 1.2);
+            let (cx, cy) = (x + width / 2.0, 21.0);
+            if index == 0 {
+                let mut ears = PathBuilder::new();
+                ears.move_to(cx - 8.0, cy - 2.0);
+                ears.line_to(cx - 8.0, cy - 9.0);
+                ears.line_to(cx - 2.0, cy - 5.0);
+                ears.line_to(cx + 2.0, cy - 5.0);
+                ears.line_to(cx + 8.0, cy - 9.0);
+                ears.line_to(cx + 8.0, cy - 2.0);
+                cv.fill(&oval(cx, cy + 1.0, 8.0, 7.0), (234, 202, 162, 255));
+                cv.stroke(&oval(cx, cy + 1.0, 8.0, 7.0), TEXT, 1.3);
+                cv.stroke(&ears.finish(), TEXT, 1.3);
+                for dx in [-3.0, 3.0] { cv.fill(&oval(cx + dx, cy, 0.9, 1.1), TEXT); }
+                cv.line(&[(cx - 1.5, cy + 3.0), (cx, cy + 4.0), (cx + 1.5, cy + 3.0)], TEXT, 1.1);
+            } else {
+                cv.stroke(&round_rect(cx - 6.5, cy - 8.0, 13.0, 17.0, 2.2), TEXT, 1.5);
+                cv.fill(&round_rect(cx - 3.5, cy - 10.0, 7.0, 4.0, 1.0), TEXT);
+                for dy in [-2.0, 2.0, 6.0] { cv.line(&[(cx - 3.5, cy + dy), (cx + 3.5, cy + dy)], TEXT, 1.2); }
+            }
+        }
+        if let Some(index) = sc.companion_hover.filter(|index| *index < 2) {
             let label = t(sc.lang, if index == 0 { Msg::CompanionChoose } else { Msg::CompanionClipboard });
-            let width = sysfont::measure(label, 1.75);
-            cv.ui_text(label, x + (COMPANION_BUTTONS[index].1-width)/2.0, 14.0, 1.75, TEXT);
+            let width = (sysfont::measure(label, 1.4) + 12.0).min(CANVAS_W - 8.0);
+            let x = (COMPANION_BUTTONS[index].0 + 15.0 - width / 2.0).clamp(4.0, CANVAS_W - width - 4.0);
+            cv.fill(&round_rect(x, 39.0, width, 17.0, 5.0), (54, 47, 38, 245));
+            cv.ui_text(label, x + 6.0, 42.0, 1.4, (250, 248, 244, 255));
         }
     }
 
@@ -573,6 +596,20 @@ pub(crate) fn editor_text_layout(panel: &Panel, caret: Option<usize>) -> EditorT
         .tag_edit
         .as_ref()
         .map_or(panel.query.as_str(), |(_, draft)| draft.as_str());
+    let mut layout = single_line_text_layout(query, viewport, text_x, text_y, caret);
+    layout.source_label = source_label;
+    layout.source_width = source_width;
+    layout
+}
+
+pub(crate) fn single_line_text_layout(
+    query: &str,
+    viewport: pl::Rect,
+    text_x: f32,
+    text_y: f32,
+    caret: Option<usize>,
+) -> EditorTextLayout<'_> {
+    let right = viewport.x + viewport.w;
     // UI entry points already cap searches at 60 and drafts at 256 scalars.
     // Keep geometry bounded even when offline callers construct larger drafts.
     let bounded = query
@@ -615,8 +652,8 @@ pub(crate) fn editor_text_layout(panel: &Panel, caret: Option<usize>) -> EditorT
         visible: &query[start_byte..end_byte],
         start,
         end,
-        source_label,
-        source_width,
+        source_label: None,
+        source_width: 0.0,
     }
 }
 
@@ -884,6 +921,7 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     // a row's pin ★ under the cursor: drawn as a tooltip after the loop (on top)
     let mut pin_tip: Option<(f32, f32, bool)> = None;
     let mut tags_tip: Option<(f32, f32)> = None;
+    let mut source_tip: Option<(f32, f32, bool)> = None;
     for i in 0..lt.rows {
         let idx = v.panel.scroll + i;
         let Some(clip) = visible.get(idx) else { break };
@@ -946,7 +984,7 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
             tx += iw + 6.0;
         }
         let cluster = if expanded {
-            3.0 * pl::ACT_ZONE
+            v.panel.row_action_width(clip)
         } else {
             pl::OVF_ZONE + pl::PIN_ZONE + if quick { 16.0 } else { 0.0 }
         };
@@ -1010,6 +1048,12 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
             let paste_cx = right - pl::ACT_ZONE - pl::ACT_ZONE / 2.0;
             let hot = |cx: f32| hx.is_some_and(|x| (x - cx).abs() <= pl::ACT_ZONE / 2.0);
             let tags_cx = right - 2.5 * pl::ACT_ZONE;
+            if let Some(source) = clip.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                let cx = right - 3.5 * pl::ACT_ZONE;
+                let enabled = v.panel.source_capture_enabled(source);
+                draw_row_btn(&mut cv, cx, mid, RowBtn::Capture(enabled), hot(cx));
+                if hot(cx) { source_tip = Some((cx, mid, !enabled)); }
+            }
             draw_row_btn(&mut cv, tags_cx, mid, RowBtn::Tags, hot(tags_cx));
             if hot(tags_cx) { tags_tip = Some((tags_cx,mid)); }
             if clip.image.is_none() {
@@ -1078,7 +1122,19 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
         1.0,
     );
     let count = i18n::clip_count(lang, v.store.len(), v.store.pinned_count());
-    cv.ui_text(&count, lt.card_x + 10.0, lt.footer_y + 3.0, 1.4, TEXT_DIM);
+    let apps = v.panel.app_manager_bounds();
+    let undo = v.panel.capture_undo_bounds();
+    let count_right = if v.panel.capture_undo.is_some() { undo.x } else { apps.x };
+    cv.ui_text(&sysfont::truncate_to_width(&count, 1.4, count_right - lt.card_x - 16.0), lt.card_x + 10.0, lt.footer_y + 3.0, 1.4, TEXT_DIM);
+    if v.panel.capture_undo.is_some() {
+        cv.fill(&round_rect(undo.x, undo.y, undo.w, undo.h, 4.0), (229, 239, 251, 255));
+        let label = sysfont::truncate_to_width(i18n::app_manager(lang, i18n::AppManagerText::Undo), 1.3, undo.w - 6.0);
+        cv.ui_text(&label, undo.x + 3.0, undo.y + 2.0, 1.3, TEXT);
+    }
+    cv.fill(&round_rect(apps.x, apps.y, apps.w, apps.h, 4.0), (237, 228, 212, 255));
+    let label = i18n::app_manager(lang, i18n::AppManagerText::Title);
+    let label = sysfont::truncate_to_width(label, 1.3, apps.w - 8.0);
+    cv.ui_text(&label, apps.x + 4.0, apps.y + 2.0, 1.3, TEXT);
     let keys = t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditKeys } else { Msg::FooterKeys });
     #[cfg(all(windows, not(feature = "portable")))]
     let keys = if v.panel.tag_edit.is_none() && visible.get(v.panel.sel).is_some_and(|clip| clip.image.is_some()) {
@@ -1137,6 +1193,9 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     if let Some((cx,cy)) = tags_tip {
         draw_tooltip(&mut cv, &lt, cx, cy-22.0, t(lang,Msg::TipTags));
     }
+    if let Some((cx, cy, enabled)) = source_tip {
+        draw_tooltip(&mut cv, &lt, cx, cy - 22.0, i18n::source_capture_action(lang, enabled));
+    }
     if let Some((cx, cy, pinned)) = pin_tip {
         let msg = if pinned { Msg::TipUnpin } else { Msg::TipPin };
         draw_tooltip(&mut cv, &lt, cx, cy - 22.0, t(lang, msg));
@@ -1163,6 +1222,7 @@ fn draw_tooltip(cv: &mut Cv, lt: &pl::Layout, anchor_x: f32, top_y: f32, label: 
 
 /// A revealed per-row action button.
 enum RowBtn {
+    Capture(bool),
     Tags,
     PasteText,
     Delete,
@@ -1192,6 +1252,12 @@ fn draw_row_btn(cv: &mut Cv, cx: f32, cy: f32, kind: RowBtn, hot: bool) {
     let b = pl::BTN;
     let bg = round_rect(cx - b / 2.0, cy - b / 2.0, b, b, 6.0);
     match kind {
+        RowBtn::Capture(enabled) => {
+            fill_chip(cv, &bg, if hot { ChipState::Active } else { ChipState::Neutral });
+            cv.stroke(&round_rect(cx - 5.0, cy - 5.0, 10.0, 10.0, 2.0), TEXT, 1.2);
+            if enabled { cv.line(&[(cx - 3.0, cy), (cx - 0.5, cy + 2.5), (cx + 3.5, cy - 2.5)], TEXT, 1.5); }
+            else { cv.line(&[(cx - 3.0, cy - 3.0), (cx + 3.0, cy + 3.0)], TEXT_DIM, 1.5); }
+        }
         RowBtn::Tags => {
             fill_chip(cv, &bg, if hot { ChipState::Active } else { ChipState::Neutral });
             cv.ui_text("#", cx-4.0, cy-6.0, 1.65, TEXT);

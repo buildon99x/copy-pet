@@ -13,6 +13,37 @@ import sys
 import time
 
 
+def validate_catalog(output, pid):
+    """Run the already-built production collector test, without building.
+
+    Cargo's dependency file distinguishes the library-test executable from the
+    actual app binary, so probing --list can never accidentally launch the app.
+    """
+    deps = Path("target/release/deps")
+    candidates = []
+    for dependency in deps.glob("clipcat-*.d"):
+        sources = dependency.read_text()
+        executable = dependency.with_suffix("")
+        if ("src/lib.rs" in sources and "src/main.rs" not in sources
+                and "src/platform/app_catalog.rs" in sources
+                and executable.is_file() and os.access(executable, os.X_OK)):
+            candidates.append(executable)
+    test_name = "platform::app_catalog::tests::mac_catalog_finds_known_fixture_application"
+    for executable in sorted(candidates, key=lambda path: path.stat().st_mtime, reverse=True):
+        listing = subprocess.run([str(executable), "--list"], capture_output=True, text=True,
+                                 check=True, timeout=20)
+        if test_name + ": test" not in listing.stdout:
+            continue
+        environment = dict(os.environ, CLIPCAT_CATALOG_FIXTURE_PID=str(pid))
+        with (output / "catalog-test.log").open("w") as log:
+            subprocess.run([str(executable), "--ignored", "--exact", test_name, "--nocapture"],
+                           env=environment, stdout=log, stderr=log, check=True, timeout=30)
+        result = json.loads((output / "catalog-result.json").read_text())
+        assert result["known_fixture_pid"] == pid and result["production_catalog_verified"], result
+        return result
+    raise RuntimeError("The current native library-test executable lacks the production catalog regression.")
+
+
 def main():
     if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Run this smoke test only on an ephemeral macOS CI runner.")
@@ -35,6 +66,7 @@ def main():
             time.sleep(3)
             if app.poll() is not None:
                 raise RuntimeError(f"macOS app exited during startup: {app.returncode}")
+            result["app_catalog"] = validate_catalog(output, app.pid)
             for token in tokens:
                 subprocess.run(["pbcopy"], input=token.encode(), check=True)
                 time.sleep(1.3)

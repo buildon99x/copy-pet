@@ -19,6 +19,11 @@ def main():
         raise SystemExit("Run only on an ephemeral Linux CI runner under Xvfb.")
     evidence = Path(os.environ["RUNNER_TEMP"]) / "clipcat-linux-validation"
     evidence.mkdir(parents=True, exist_ok=True)
+    # The preceding private-Xvfb `cargo test ... x11_ -- --ignored` CI step
+    # selects x11_catalog_and_capture_use_the_same_synthetic_class. Require its
+    # evidence so a skipped collector regression cannot look like full coverage.
+    catalog = json.loads((evidence / "catalog-result.json").read_text())
+    assert catalog["production_catalog_verified"] and catalog["capture_source_matches"], catalog
     # Repeated local/CI attempts must not accept a previous target's readiness
     # file or persisted profile. Preserve each attempt as separate evidence.
     output = Path(tempfile.mkdtemp(prefix="run-", dir=evidence))
@@ -31,7 +36,7 @@ def main():
     }))
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/clipcat").resolve()
     tokens = [f"ClipCat Linux synthetic {os.getpid()} {n}" for n in range(3)]
-    result = {"binary": str(binary), "profile": str(profile)}
+    result = {"binary": str(binary), "profile": str(profile), "app_catalog": catalog}
     env = dict(os.environ, CLIPCAT_CONFIG_DIR=str(profile))
     target = None
     window = None

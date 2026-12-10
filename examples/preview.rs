@@ -513,6 +513,39 @@ fn main() {
         save(&pm,&dir,&format!("11-cat-petting-{}",lang.code()));
     }
     for lang in [Lang::En, Lang::Ko] {
+        let mut p = clipcat::pet::Pet::new(clipcat::state::Persist::default());
+        p.st.set_lang(lang);
+        p.st.onboarded = true;
+        let (w, h) = p.canvas_size();
+        let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-idle-{}", lang.code()));
+        p.set_hover(true);
+        p.set_cursor(23.0 * p.scale(), 21.0 * p.scale());
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-hover-{}", lang.code()));
+        p.set_hover(false);
+        p.clear_cursor();
+        p.set_app_capture("synthetic.editor", false);
+        p.set_app_capture("synthetic.browser", false);
+        p.set_app_capture("synthetic.browser", true);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        p.open_app_manager();
+        let (w, h) = p.canvas_size();
+        let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("app-manager-{}", lang.code()));
+        p.apply_accessibility_command(clipcat::accessibility::Command::AppPicker);
+        if let Some(token) = p.take_app_catalog_request() {
+            p.receive_app_catalog(token, Ok(vec![
+                clipcat::app_manager::CaptureApp { source: "synthetic.notes".into(), name: "Notes · 메모장".into() },
+                clipcat::app_manager::CaptureApp { source: "synthetic.browser".into(), name: "Browser · 브라우저".into() },
+            ]));
+        }
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("app-picker-{}", lang.code()));
+    }
+    for lang in [Lang::En, Lang::Ko] {
         for state in ["empty", "paused", "no-match"] {
             let mut panel = Panel::default(); panel.toggle(); panel.standalone=true;
             let mut store = ClipStore::default();

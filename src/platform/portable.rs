@@ -192,7 +192,9 @@ impl AccessibilityBridge {
             KeyCode::Tab => self.model.move_focus(pet, self.surface, mods.shift_key()),
             KeyCode::Escape => {
                 self.model.clear_focus();
-                return (true, None);
+                // The settings modal still owns Back/Close on this press;
+                // leaving semantic navigation must not swallow its Escape.
+                return (!pet.app_manager_open(), None);
             }
             KeyCode::KeyA if ctrl => return (self.model.select_all(pet, self.surface), None),
             KeyCode::Backspace => self.model.backspace(pet, self.surface),
@@ -280,9 +282,9 @@ struct PortableApp {
     clip_rx: Receiver<ClipCapture>,
     suppress: Suppress,
     hotkey: RegisteredHotkey,
+    app_catalog: super::app_catalog::AppCatalogWorker,
+    manager_active: bool,
     hotkey_label: String,
-    #[cfg(not(target_os = "macos"))]
-    privacy_source: Option<String>,
     // interaction
     cursor: PhysicalPosition<f64>,
     mouse_down: bool,
@@ -375,6 +377,7 @@ fn card_rect(origin_x: f32, origin_y: f32, l: &panel::Layout, density: Density) 
 
 impl PortableApp {
     fn run_accessibility(&mut self, command: AccessibilityCommand, flyout: bool) {
+        if matches!(command, AccessibilityCommand::Focus) && !self.pet.panel_open() { self.pet.set_companion_keyboard_controls(true); }
         let pick = self.pet.apply_accessibility_command(command);
         #[cfg(target_os = "macos")]
         if flyout {
@@ -413,6 +416,11 @@ impl PortableApp {
         bridge.is_some_and(|bridge| bridge.model.editor_focused(&self.pet, bridge.surface))
     }
     fn accessibility_key(&mut self, event: &winit::event::KeyEvent, flyout: bool) -> bool {
+        if !event.repeat && event.physical_key == PhysicalKey::Code(KeyCode::F6)
+            && (self.mods.control_key() || self.mods.super_key()) && !self.mods.alt_key() && !self.pet.panel_open() {
+            self.pet.set_companion_keyboard_controls(true);
+        }
+        if event.physical_key == PhysicalKey::Code(KeyCode::Escape) { self.pet.set_companion_keyboard_controls(false); }
         #[cfg(target_os = "macos")]
         let bridge = if flyout {
             self.flyout.as_mut().map(|f| &mut f.accessibility)
@@ -532,10 +540,10 @@ impl PortableApp {
             h: h as u32,
             last_frame: Instant::now(),
             clip_rx,
-            #[cfg(not(target_os = "macos"))]
-            privacy_source: None,
             suppress,
             hotkey,
+            app_catalog: super::app_catalog::AppCatalogWorker::new(),
+            manager_active: false,
             hotkey_label,
             cursor: PhysicalPosition::new(0.0, 0.0),
             mouse_down: false,
@@ -559,7 +567,28 @@ impl PortableApp {
     /// Resizes the window/buffers to the wanted size (scale or panel layout
     /// changed), shifted by `Pet::take_window_shift` so the cat stays put
     /// on screen, then repaints.
+    fn sync_app_manager(&mut self) {
+        let open = self.pet.app_manager_open();
+        if open && !self.manager_active {
+            self.manager_active = true;
+            #[cfg(target_os = "macos")]
+            {
+                self.pending_paste = None;
+                self.paste_target = None;
+            }
+            self.pet.show_window();
+            self.apply_window_level();
+            if let Some(window) = self.window.as_ref() { window.focus_window(); }
+            #[cfg(target_os = "macos")]
+            if let Some(flyout) = self.flyout.as_ref() { flyout.window.set_visible(false); }
+        } else if !open {
+            self.manager_active = false;
+            self.app_catalog.cancel_pending();
+        }
+    }
+
     fn apply_size(&mut self) {
+        self.sync_app_manager();
         #[cfg(target_os = "macos")]
         self.reconcile_flyout();
         let Some(window) = self.window.clone() else {
@@ -686,7 +715,7 @@ impl PortableApp {
     fn save_position(&mut self) {
         if let Some(window) = &self.window {
             if let Ok(pos) = window.outer_position() {
-                self.pet.save_pos(pos.x, pos.y);
+                self.pet.save_pos_at_density(pos.x, pos.y, self.density);
                 return;
             }
         }
@@ -931,22 +960,7 @@ impl PortableApp {
                 self.pet.apply_menu_action(crate::menu::MenuAction::SetRetention(days));
             }
             #[cfg(not(target_os = "macos"))]
-            KeyCode::BracketRight => {
-                let sources = self.pet.privacy_sources();
-                if !sources.is_empty() {
-                    let index = self.privacy_source.as_ref().and_then(|n| sources.iter().position(|s| s == n))
-                        .map_or(0, |i| (i + 1) % sources.len());
-                    let name = &sources[index];
-                    self.pet.set_toast(crate::i18n::source_status(self.pet.lang(), name, self.pet.st.excludes(name)), 3.0);
-                    self.privacy_source = Some(name.clone());
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            KeyCode::KeyE => {
-                if let Some(name) = &self.privacy_source {
-                    self.pet.apply_menu_action(crate::menu::MenuAction::ToggleExcludedSource(name.clone()));
-                }
-            }
+            KeyCode::KeyE => self.pet.open_app_manager(),
             KeyCode::KeyO => self.pet.toggle_panel_autoclose(),
             KeyCode::KeyV => self.pet.toggle_panel_view(),
             KeyCode::KeyU => {
@@ -965,6 +979,8 @@ impl PortableApp {
 
     /// Keyboard input while the panel is open: search + navigation.
     fn panel_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.pet.app_manager_open() && event.repeat
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)) { return; }
         if self.accessibility_key(event,false){return;}
         // Ctrl on Linux/Windows-portable, Cmd on macOS — accept either
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -1325,6 +1341,7 @@ impl PortableApp {
     /// After a flyout click/key: hide the window if the panel closed (a pick
     /// with auto-close, or Esc), then hand any picked clip to the clipboard.
     fn after_flyout_action(&mut self, pick: Option<ClipPick>) {
+        if self.pet.app_manager_open() { self.sync_app_manager(); self.apply_size(); return; }
         if !self.pet.flyout_open() {
             if let Some(f) = self.flyout.as_ref() {
                 f.window.set_visible(false);
@@ -1469,7 +1486,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                     }
                 }
             }
-            WindowEvent::Focused(false) => self.reset_click_state(),
+            WindowEvent::Focused(false) => { self.reset_click_state(); self.pet.set_companion_keyboard_controls(false); },
             WindowEvent::CursorEntered { .. } => self.pet.set_hover(true),
             WindowEvent::CursorLeft { .. } => {
                 self.pet.set_hover(false);
@@ -1621,6 +1638,9 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_app_manager();
+        if let Some(id) = self.pet.take_app_catalog_request() { self.app_catalog.request(id); }
+        if let Some((id, result)) = self.app_catalog.poll() { self.pet.receive_app_catalog(id, result); }
         self.update_accessibility();
         #[cfg(target_os = "macos")]
         if !self.pet.flyout_open() && !self.pet.embedded_panel_open() {

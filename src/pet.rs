@@ -4,6 +4,9 @@
 //! trays — the platform backends drive it by feeding copy
 //! events, calling [`Pet::advance`] each tick and presenting [`Pet::render`].
 
+use crate::app_manager::{
+    self, Action as AppAction, AppManager, AppRow, CaptureApp, Mode as AppMode, Undo as AppUndo,
+};
 use crate::clip_image::ClipImage;
 use crate::clipboard::{ClipStore, RichFormats};
 use crate::i18n::{self, t, Lang, Msg};
@@ -41,7 +44,14 @@ pub struct ClipPick {
 #[cfg(any(test, all(windows, not(feature = "portable"))))]
 impl ClipPick {
     pub(crate) fn recognized_text(text: &str) -> Self {
-        Self { text: text.to_owned(), paste: false, plain_only: true, formats: None, image: None, origin: None }
+        Self {
+            text: text.to_owned(),
+            paste: false,
+            plain_only: true,
+            formats: None,
+            image: None,
+            origin: None,
+        }
     }
 }
 
@@ -73,7 +83,12 @@ fn ease_press(p: f32) -> f32 {
 /// Builds a submenu of mutually-exclusive `msgs[i]` radio items, checking the
 /// one at `current` and mapping each index through `mk_action` (e.g. to wrap
 /// it in a `u8`-valued `MenuAction` variant).
-fn radio_items(lang: Lang, msgs: &[Msg], current: usize, mk_action: impl Fn(usize) -> MenuAction) -> Vec<MenuEntry> {
+fn radio_items(
+    lang: Lang,
+    msgs: &[Msg],
+    current: usize,
+    mk_action: impl Fn(usize) -> MenuAction,
+) -> Vec<MenuEntry> {
     msgs.iter()
         .enumerate()
         .map(|(i, msg)| MenuItem::leaf(t(lang, *msg), mk_action(i), current == i))
@@ -100,6 +115,14 @@ pub struct Pet {
     pub st: Persist,
     cat_art: crate::hunter_art::CatArt,
     pub cat_picker: Option<crate::cat_picker::CatPicker>,
+    pub app_manager: Option<AppManager>,
+    app_manager_serial: u64,
+    app_catalog_serial: u64,
+    app_catalog_pending: Option<(u64, u64)>,
+    app_catalog_request: Option<u64>,
+    app_capture_undo: Option<AppUndo>,
+    companion_hover: bool,
+    companion_keyboard: bool,
     /// Compact gallery pixels only; moved into the picker while it is open.
     picker_assets: Option<crate::cat_picker::PickerAssets>,
     pub clips: ClipStore,
@@ -162,24 +185,36 @@ pub struct Pet {
 }
 
 impl Pet {
-    pub fn new(st: Persist) -> Pet {
+    pub fn new(mut st: Persist) -> Pet {
+        st.normalize_managed_apps();
         let now = Instant::now();
-        let mut panel = Panel::with_geometry(st.panel_w, st.panel_h, (st.panel_off_x, st.panel_off_y));
+        let mut panel =
+            Panel::with_geometry(st.panel_w, st.panel_h, (st.panel_off_x, st.panel_off_y));
         panel.cat_scale = SCALES[st.scale_idx.min(2)];
         panel.view = st.panel_view.min(1);
+        panel.excluded_sources = st.excluded_sources.clone();
 
         let kind = crate::cat::CatKind::from_id(&st.cat_kind);
         let cat_art = crate::hunter_art::CatArt::load(kind).expect("bundled cat atlas");
         let mut clips = ClipStore::load();
         Self::expire_history(&mut clips, st.retention_days);
         Pet {
-
             #[cfg(any(not(windows), feature = "portable"))]
             source_policy: crate::capture_policy::SourcePolicy::new(&st.excluded_sources),
-            capture_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::from(!st.clip_capture))),
+            capture_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::from(
+                !st.clip_capture,
+            ))),
             capture_boundary: Default::default(),
             cat_art,
             cat_picker: None,
+            app_manager: None,
+            app_manager_serial: 0,
+            app_catalog_serial: 0,
+            app_catalog_pending: None,
+            app_catalog_request: None,
+            app_capture_undo: None,
+            companion_hover: false,
+            companion_keyboard: false,
             picker_assets: None,
             st,
             clips,
@@ -241,7 +276,21 @@ impl Pet {
     }
 
     pub fn set_hover(&mut self, hover: bool) {
-        let _ = hover;
+        if self.companion_hover != hover {
+            self.companion_hover = hover;
+            self.last_visual = None;
+        }
+    }
+    pub fn companion_controls_visible(&self) -> bool {
+        !self.panel.open
+            && self.st.window_level != 2
+            && (self.companion_hover || self.companion_keyboard)
+    }
+    pub fn set_companion_keyboard_controls(&mut self, visible: bool) {
+        if self.companion_keyboard != visible {
+            self.companion_keyboard = visible;
+            self.last_visual = None;
+        }
     }
 
     /// Footer hint shown in the panel (backend-specific hotkey text).
@@ -251,7 +300,10 @@ impl Pet {
 
     /// Explicit UI feedback only; clipboard content is never a live announcement.
     pub fn accessibility_status(&self) -> Option<&str> {
-        self.toast.as_ref().filter(|(_, until)| *until > self.now_t()).map(|(text, _)| text.as_str())
+        self.toast
+            .as_ref()
+            .filter(|(_, until)| *until > self.now_t())
+            .map(|(text, _)| text.as_str())
     }
 
     // ---- auto-update (crate::update, ADR-0009) -------------------------------
@@ -400,6 +452,9 @@ impl Pet {
         // moving the cat by (dx, dy) under a panel-anchored relayout is the
         // card sliding by (-dx, -dy); drag_by applies the same MAX_OFF clamp.
         self.relayout_panel_anchored(|p| p.panel.drag_by(PanelDrag::Move, -dx, -dy));
+        if self.app_manager.is_some() {
+            return true; // Keep the cat movable without persisting modal geometry.
+        }
         self.panel.refresh(&self.clips);
         self.st.panel_off_x = self.panel.off.0;
         self.st.panel_off_y = self.panel.off.1;
@@ -497,17 +552,35 @@ impl Pet {
         self.copy_feedback(badge);
     }
 
-    pub fn on_copy_image(&mut self, image: ClipImage, source: Option<String>, badge: Option<Badge>) {
-        if !self.st.clip_capture || source.as_deref().is_some_and(|name| self.st.excludes(name)) { return; }
+    pub fn on_copy_image(
+        &mut self,
+        image: ClipImage,
+        source: Option<String>,
+        badge: Option<Badge>,
+    ) {
+        if !self.st.clip_capture || source.as_deref().is_some_and(|name| self.st.excludes(name)) {
+            return;
+        }
         let badge = badge.unwrap_or_else(|| Badge::from_source(source.as_deref()));
-        if self.clips.add_image(image, source) { self.copy_feedback(badge); }
+        if self.clips.add_image(image, source) {
+            self.copy_feedback(badge);
+        }
     }
 
     #[cfg(all(windows, not(feature = "portable")))]
-    pub(crate) fn on_copy_prepared_image(&mut self, image: crate::clip_image::PreparedImage, source: Option<String>, badge: Option<Badge>) {
-        if !self.st.clip_capture || source.as_deref().is_some_and(|name| self.st.excludes(name)) { return; }
+    pub(crate) fn on_copy_prepared_image(
+        &mut self,
+        image: crate::clip_image::PreparedImage,
+        source: Option<String>,
+        badge: Option<Badge>,
+    ) {
+        if !self.st.clip_capture || source.as_deref().is_some_and(|name| self.st.excludes(name)) {
+            return;
+        }
         let badge = badge.unwrap_or_else(|| Badge::from_source(source.as_deref()));
-        if self.clips.add_prepared_image(image, source) { self.copy_feedback(badge); }
+        if self.clips.add_prepared_image(image, source) {
+            self.copy_feedback(badge);
+        }
     }
 
     fn copy_feedback(&mut self, badge: Badge) {
@@ -527,9 +600,18 @@ impl Pet {
     }
 
     pub fn toggle_panel(&mut self) {
+        if self.app_manager.is_some() {
+            self.close_app_manager();
+            return;
+        }
         // This toggle belongs to the cat window (middle-click / local menu).
-        if self.flyout { self.close_flyout(); }
-        if self.cat_picker.is_some() { self.close_cat_picker(); return; }
+        if self.flyout {
+            self.close_flyout();
+        }
+        if self.cat_picker.is_some() {
+            self.close_cat_picker();
+            return;
+        }
         self.drag = None;
         self.relayout(|p| {
             // Opening the panel for the first time retires the first-run hint.
@@ -557,7 +639,12 @@ impl Pet {
     /// search/filter is preserved); the backend still brings the window to the
     /// front so an obscured or hidden panel reappears.
     pub fn open_panel(&mut self) {
-        if self.cat_picker.is_some() { self.close_cat_picker(); }
+        if self.app_manager.is_some() {
+            self.close_app_manager();
+        }
+        if self.cat_picker.is_some() {
+            self.close_cat_picker();
+        }
         if !self.panel.open {
             self.toggle_panel();
         }
@@ -579,7 +666,12 @@ impl Pet {
     /// no panel; the backend positions the flyout window at the focused app's
     /// text caret. Idempotent on panel contents when already a flyout.
     pub fn open_flyout(&mut self) {
-        if self.cat_picker.is_some() { self.close_cat_picker(); }
+        if self.app_manager.is_some() {
+            self.close_app_manager();
+        }
+        if self.cat_picker.is_some() {
+            self.close_cat_picker();
+        }
         // An embedded (middle-click) panel must retract first so the cat
         // window returns to its plain size before the flyout takes over.
         if self.panel.open && !self.flyout {
@@ -676,6 +768,11 @@ impl Pet {
             return;
         }
         self.relayout(|p| p.panel.drag_by(PanelDrag::Move, dx, dy));
+        // A modal fit belongs only to this surface. Keep ordinary persisted
+        // geometry and hidden history selection unchanged, including on Quit.
+        if self.app_manager.is_some() {
+            return;
+        }
         self.panel.refresh(&self.clips);
         self.st.panel_off_x = self.panel.off.0;
         self.st.panel_off_y = self.panel.off.1;
@@ -689,7 +786,9 @@ impl Pet {
     /// drag started (the backend then feeds deltas and must not treat the
     /// press as a click).
     pub fn panel_drag_start(&mut self, cx: f32, cy: f32) -> bool {
-        if self.cat_picker.is_some() { return false; }
+        if self.cat_picker.is_some() || self.app_manager.is_some() {
+            return false;
+        }
         self.drag = self.panel.drag_hit(cx, cy);
         self.drag.is_some()
     }
@@ -742,11 +841,16 @@ impl Pet {
     /// Tracks the cursor (window-canvas coords) for panel hover highlights.
     pub fn set_cursor(&mut self, cx: f32, cy: f32) {
         self.panel.cursor = Some((cx, cy));
+        if !self.panel.open {
+            self.set_hover(true);
+        }
     }
 
     /// Actions in the cat window's labeled companion controls.
     pub fn companion_action_at(&self, cx: f32, cy: f32) -> Option<MenuAction> {
-        if self.panel.open || self.st.window_level == 2 { return None; }
+        if !self.companion_controls_visible() {
+            return None;
+        }
         let (x, y) = self.cat_point(cx, cy);
         match render::companion_button_at(x, y) {
             Some(0) => Some(MenuAction::OpenCatPicker),
@@ -757,6 +861,7 @@ impl Pet {
 
     pub fn clear_cursor(&mut self) {
         self.panel.cursor = None;
+        self.set_hover(false);
     }
 
     /// True when the point (window-canvas coords) lands on the open panel.
@@ -786,74 +891,224 @@ impl Pet {
     /// Accessibility requests have already been checked against the visible
     /// semantic tree. Reuse the ordinary actions so privacy/output contracts
     /// cannot diverge between mouse, keyboard and assistive technology.
-    pub fn apply_accessibility_command(&mut self, command: crate::accessibility::Command) -> Option<ClipPick> {
+    pub fn apply_accessibility_command(
+        &mut self,
+        command: crate::accessibility::Command,
+    ) -> Option<ClipPick> {
         use crate::accessibility::Command as A;
-        if command != A::ClearHistory { self.panel.clear_armed = false; }
+        if self.app_manager.is_some()
+            && !matches!(
+                &command,
+                A::Focus
+                    | A::OpenAppManager
+                    | A::AppPicker
+                    | A::AppRefresh
+                    | A::AppUndo
+                    | A::AppSetCapture { .. }
+                    | A::AppChoose(_)
+                    | A::AppSelect(_)
+                    | A::AppScrollTo { .. }
+                    | A::Close
+                    | A::Navigation(_)
+                    | A::BeginSearch
+                    | A::SetSearch(_)
+            )
+        {
+            return None;
+        }
+        if command != A::ClearHistory {
+            self.panel.clear_armed = false;
+        }
         match command {
-            A::Focus => {},
+            A::Focus => {
+                if !self.panel.open {
+                    self.set_companion_keyboard_controls(true);
+                }
+            }
+            A::OpenAppManager => self.open_app_manager(),
+            A::AppPicker => self.app_manager_action(AppAction::Add),
+            A::AppRefresh => self.app_manager_action(AppAction::Refresh),
+            A::AppUndo => {
+                if self
+                    .app_manager
+                    .as_ref()
+                    .is_none_or(|m| m.mode == AppMode::Manage)
+                {
+                    self.undo_app_capture();
+                }
+            }
+            A::AppSetCapture { source, enabled } => {
+                self.app_manager_action(AppAction::SetCapture { source, enabled })
+            }
+            A::AppChoose(source) => self.app_manager_action(AppAction::Choose(source)),
+            A::AppSelect(source) => {
+                if let Some(manager) = self.app_manager.as_mut() {
+                    manager.select_source(&source);
+                }
+            }
+            A::AppScrollTo { position } => self.app_manager_action(AppAction::ScrollTo(position)),
+            A::SetSourceCapture(id, source, enabled) => {
+                if self
+                    .clips
+                    .get(id)
+                    .and_then(|clip| clip.source.as_deref())
+                    .is_some_and(|current| crate::clipboard::eq_ci(current, &source))
+                {
+                    return self.run_action(PanelAction::SetSourceCapture(id, enabled));
+                }
+            }
             A::PetCat => self.pet(),
             A::ScrollTo { position } => {
                 let l = self.panel.active_layout();
                 let count = self.panel.visible(&self.clips).len();
                 self.panel.scroll = position.min(count.saturating_sub(l.rows));
-                self.panel.sel = self.panel.sel.clamp(self.panel.scroll, self.panel.scroll.saturating_add(l.rows.saturating_sub(1))).min(count.saturating_sub(1));
+                self.panel.sel = self
+                    .panel
+                    .sel
+                    .clamp(
+                        self.panel.scroll,
+                        self.panel.scroll.saturating_add(l.rows.saturating_sub(1)),
+                    )
+                    .min(count.saturating_sub(1));
                 self.panel.expanded = None;
-            },
-            A::OpenGallery => self.open_cat_picker(),
-            A::OpenHistory => self.open_panel(),
+            }
+            A::OpenGallery => {
+                if self.companion_controls_visible() {
+                    self.open_cat_picker();
+                }
+            }
+            A::OpenHistory => {
+                if self.companion_controls_visible() {
+                    self.open_panel();
+                }
+            }
             A::SelectCat(kind) => {
                 if let Some(picker) = self.cat_picker.as_mut() {
-                    let current = crate::cat::CatKind::ALL.iter().position(|k| *k == picker.selected).unwrap_or(0);
-                    let next = crate::cat::CatKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+                    let current = crate::cat::CatKind::ALL
+                        .iter()
+                        .position(|k| *k == picker.selected)
+                        .unwrap_or(0);
+                    let next = crate::cat::CatKind::ALL
+                        .iter()
+                        .position(|k| *k == kind)
+                        .unwrap_or(0);
                     picker.navigate(next as isize - current as isize);
                 }
-            },
-            A::Preview(mode) => { if let Some(picker) = self.cat_picker.as_mut() { picker.preview_mode(mode); } },
-            A::ApplyCat => { return self.panel_nav(NavKey::Enter); },
-            A::Close => { if self.cat_picker.is_some() { self.close_cat_picker(); } else { self.dismiss_panel(); } },
+            }
+            A::Preview(mode) => {
+                if let Some(picker) = self.cat_picker.as_mut() {
+                    picker.preview_mode(mode);
+                }
+            }
+            A::ApplyCat => {
+                return self.panel_nav(NavKey::Enter);
+            }
+            A::Close => {
+                if self.app_manager.is_some() {
+                    self.close_app_manager();
+                } else if self.cat_picker.is_some() {
+                    self.close_cat_picker();
+                } else {
+                    self.dismiss_panel();
+                }
+            }
             A::Navigation(key) => return self.panel_nav(key),
             A::CycleSource => self.panel.cycle_source(&self.clips),
             A::ToggleView => return self.run_action(PanelAction::ToggleView),
             A::ToggleCapture => return self.run_action(PanelAction::ToggleCapture),
             A::ToggleLanguage => return self.run_action(PanelAction::ToggleLang),
             A::ClearHistory => {
-                let action = if self.panel.clear_armed { self.panel.clear_armed = false; PanelAction::Clear }
-                    else { self.panel.clear_armed = true; PanelAction::ArmClear };
+                let action = if self.panel.clear_armed {
+                    self.panel.clear_armed = false;
+                    PanelAction::Clear
+                } else {
+                    self.panel.clear_armed = true;
+                    PanelAction::ArmClear
+                };
                 return self.run_action(action);
-            },
+            }
             A::SelectClip(id) => self.panel.focus_id(&self.clips, id),
             A::Copy(id) => return self.run_action(PanelAction::Copy(id)),
             A::PasteText(id) => return self.run_action(PanelAction::PasteText(id)),
             A::TogglePin(id) => return self.run_action(PanelAction::TogglePin(id)),
             A::Delete(id) => return self.run_action(PanelAction::Delete(id)),
-            A::More(id) => { if self.clips.get(id).is_some() { self.panel.expanded = Some(id); self.panel.focus_id(&self.clips, id); } },
+            A::More(id) => {
+                if self.clips.get(id).is_some() {
+                    self.panel.expanded = Some(id);
+                    self.panel.focus_id(&self.clips, id);
+                }
+            }
             A::EditTags(id) | A::BeginTags(id) => {
-                if command == A::BeginTags(id) && self.panel.tag_edit.as_ref().is_some_and(|(editing,_)| *editing == id) { return None; }
+                if command == A::BeginTags(id)
+                    && self
+                        .panel
+                        .tag_edit
+                        .as_ref()
+                        .is_some_and(|(editing, _)| *editing == id)
+                {
+                    return None;
+                }
                 if let Some(clip) = self.clips.get(id) {
                     self.panel.tag_edit = Some((id, clip.tags.join(", ")));
                     self.panel.tag_select_all = false;
                     self.panel.expanded = None;
                 }
-            },
-            A::BeginSearch => { self.panel.tag_edit = None; self.panel.expanded = None; },
+            }
+            A::BeginSearch => {
+                if self.app_manager.is_none() {
+                    self.panel.tag_edit = None;
+                    self.panel.expanded = None;
+                }
+            }
             A::SetSearch(value) => {
+                if self.app_manager.is_some() {
+                    self.app_manager_set_query(value);
+                    return None;
+                }
                 self.panel.tag_edit = None;
                 self.panel.query = value.chars().filter(|c| !c.is_control()).take(60).collect();
-                self.panel.scroll = 0; self.panel.sel = 0; self.panel.expanded = None;
-            },
+                self.panel.scroll = 0;
+                self.panel.sel = 0;
+                self.panel.expanded = None;
+            }
             A::SetTagsDraft { id, value } => {
                 if let Some((editing, draft)) = self.panel.tag_edit.as_mut() {
-                    if *editing == id { *draft = value.chars().filter(|c| !c.is_control()).take(256).collect(); self.panel.tag_select_all = false; }
+                    if *editing == id {
+                        *draft = value
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect();
+                        self.panel.tag_select_all = false;
+                    }
                 }
-            },
+            }
         }
         self.last_visual = None;
         None
     }
 
     fn run_action_at(&mut self, action: PanelAction, now: u64) -> Option<ClipPick> {
+        if self.app_manager.is_some() {
+            return None;
+        }
         Self::expire_history_at(&mut self.clips, self.st.retention_days, now);
         match action {
+            PanelAction::OpenAppManager => self.open_app_manager(),
+            PanelAction::UndoAppCapture => {
+                self.undo_app_capture();
+            }
+            PanelAction::SetSourceCapture(id, enabled) => {
+                if let Some(source) = self
+                    .clips
+                    .get(id)
+                    .and_then(|clip| clip.source.as_ref())
+                    .filter(|source| !source.is_empty())
+                    .cloned()
+                {
+                    self.set_app_capture(&source, enabled);
+                }
+            }
             PanelAction::Copy(id) => {
                 if self.workbench.adding {
                     if let Some(clip) = self.clips.get(id) {
@@ -893,7 +1148,9 @@ impl Pet {
                 }
                 // "paste as text": strip formatting and paste it explicitly
                 if let Some(clip) = self.clips.get(id) {
-                    if clip.image.is_some() { return None; }
+                    if clip.image.is_some() {
+                        return None;
+                    }
                     let pick = ClipPick {
                         text: clip.text.clone(),
                         paste: true,
@@ -953,7 +1210,6 @@ impl Pet {
                 self.capture_boundary.advance(&self.capture_epoch, 1);
                 self.st.clip_capture = !self.st.clip_capture;
                 if !self.st.clip_capture {
-
                     self.affection = None;
                     self.affection_pending = false;
                     self.cat_press = None;
@@ -963,7 +1219,11 @@ impl Pet {
                     self.particles.clear();
                     self.squash = 0.0;
                 }
-                self.toggle_bool_toast(self.st.clip_capture, Msg::ToastCaptureOn, Msg::ToastCapturePaused);
+                self.toggle_bool_toast(
+                    self.st.clip_capture,
+                    Msg::ToastCaptureOn,
+                    Msg::ToastCapturePaused,
+                );
             }
             PanelAction::ToggleLang => {
                 let lang = self.lang().toggled();
@@ -1031,16 +1291,32 @@ impl Pet {
 
     /// A click at window-canvas coords while the panel is open.
     pub fn panel_click(&mut self, cx: f32, cy: f32) -> Option<ClipPick> {
+        if let Some(manager) = self.app_manager.as_mut() {
+            let l = self.panel.layout();
+            let action = manager.click(cx - l.card_x, cy - l.card_y);
+            self.app_manager_action(action);
+            return None;
+        }
         if self.cat_picker.is_some() {
             let l = self.panel.layout();
-            let action = self.cat_picker.as_mut().unwrap().click(cx-l.card_x, cy-l.card_y);
+            let action = self
+                .cat_picker
+                .as_mut()
+                .unwrap()
+                .click(cx - l.card_x, cy - l.card_y);
             match action {
                 crate::cat_picker::Action::Apply(kind) => {
-                    if self.select_cat(kind).is_ok() { self.close_cat_picker(); }
-                    else { self.set_toast(i18n::picker(self.lang(), i18n::PickerText::Error).into(), 3.0); }
-                },
+                    if self.select_cat(kind).is_ok() {
+                        self.close_cat_picker();
+                    } else {
+                        self.set_toast(
+                            i18n::picker(self.lang(), i18n::PickerText::Error).into(),
+                            3.0,
+                        );
+                    }
+                }
                 crate::cat_picker::Action::Close => self.close_cat_picker(),
-                crate::cat_picker::Action::None => {},
+                crate::cat_picker::Action::None => {}
             }
             self.last_visual = None;
             return None;
@@ -1088,7 +1364,14 @@ impl Pet {
     }
     /// Mouse wheel over the panel (positive rows = scroll down).
     pub fn panel_wheel(&mut self, rows: i32) {
-        if self.cat_picker.is_some() { return; }
+        if let Some(manager) = self.app_manager.as_mut() {
+            manager.wheel(rows as isize);
+            self.last_visual = None;
+            return;
+        }
+        if self.cat_picker.is_some() {
+            return;
+        }
         if self.workbench.open {
             self.workbench
                 .wheel(rows, self.panel.active_layout().rows, self.lang());
@@ -1100,8 +1383,16 @@ impl Pet {
 
     /// Printable character while the panel is open (search input).
     pub fn panel_char(&mut self, c: char) {
-        if let Some(picker)=self.cat_picker.as_mut() {
-            if ('1'..='4').contains(&c) { picker.preview_mode(c as u8-b'1'); self.last_visual=None; }
+        if let Some(manager) = self.app_manager.as_mut() {
+            manager.input(c);
+            self.last_visual = None;
+            return;
+        }
+        if let Some(picker) = self.cat_picker.as_mut() {
+            if ('1'..='4').contains(&c) {
+                picker.preview_mode(c as u8 - b'1');
+                self.last_visual = None;
+            }
             return;
         }
         if self.workbench.open {
@@ -1114,14 +1405,39 @@ impl Pet {
 
     /// Navigation key while the panel is open.
     pub fn panel_nav(&mut self, key: NavKey) -> Option<ClipPick> {
-        if let Some(picker)=self.cat_picker.as_mut() {
+        if key == NavKey::AppManager {
+            self.open_app_manager();
+            return None;
+        }
+        if let Some(manager) = self.app_manager.as_mut() {
+            let action = if key == NavKey::UndoAppCapture && manager.mode == AppMode::Manage {
+                AppAction::Undo
+            } else {
+                manager.nav(key)
+            };
+            self.app_manager_action(action);
+            return None;
+        }
+        if key == NavKey::UndoAppCapture {
+            self.undo_app_capture();
+            return None;
+        }
+        if let Some(picker) = self.cat_picker.as_mut() {
             match key {
-                NavKey::Left => picker.navigate(-1), NavKey::Right => picker.navigate(1),
-                NavKey::Up => picker.navigate(-4), NavKey::Down => picker.navigate(4),
-                NavKey::Enter => { let kind=picker.selected; if self.select_cat(kind).is_ok() { self.close_cat_picker(); } },
-                NavKey::Esc => self.close_cat_picker(), _=>{},
+                NavKey::Left => picker.navigate(-1),
+                NavKey::Right => picker.navigate(1),
+                NavKey::Up => picker.navigate(-4),
+                NavKey::Down => picker.navigate(4),
+                NavKey::Enter => {
+                    let kind = picker.selected;
+                    if self.select_cat(kind).is_ok() {
+                        self.close_cat_picker();
+                    }
+                }
+                NavKey::Esc => self.close_cat_picker(),
+                _ => {}
             }
-            self.last_visual=None;
+            self.last_visual = None;
             return None;
         }
         if key == NavKey::Workbench {
@@ -1155,7 +1471,9 @@ impl Pet {
     /// Retained for legacy draft compatibility and offline tooling.
     /// The app exposes no menu, footer or keyboard entry to this mode.
     pub fn open_workbench(&mut self) {
-        if self.cat_picker.is_some() { self.close_cat_picker(); }
+        if self.cat_picker.is_some() {
+            self.close_cat_picker();
+        }
         if !self.panel.open {
             self.toggle_panel();
         }
@@ -1175,7 +1493,11 @@ impl Pet {
     }
 
     pub fn workbench_editing(&self) -> bool {
-        self.cat_picker.is_none() && self.panel.open && self.workbench.open && self.workbench.editing()
+        self.app_manager.is_none()
+            && self.cat_picker.is_none()
+            && self.panel.open
+            && self.workbench.open
+            && self.workbench.editing()
     }
 
     /// Receives an explicit paste while our editor has focus, never global input.
@@ -1188,17 +1510,27 @@ impl Pet {
 
     /// Explicit clipboard input belongs only to a visible text editor.
     pub fn panel_editor_accepts_paste(&self) -> bool {
-        self.panel.open && self.cat_picker.is_none()
+        self.panel.open
+            && self.cat_picker.is_none()
             && (!self.workbench.open || self.workbench_editing())
     }
 
     pub fn panel_editor_paste(&mut self, text: &str) -> bool {
-        if !self.panel_editor_accepts_paste() { return false; }
+        if !self.panel_editor_accepts_paste() {
+            return false;
+        }
+        if let Some(manager) = self.app_manager.as_mut() {
+            manager.paste(text);
+            self.last_visual = None;
+            return true;
+        }
         if self.workbench_editing() {
             self.workbench_paste(text);
         } else {
             // Match typed text limits; pasted controls never select a clip or submit.
-            for c in text.chars().take(256) { self.panel.input_char(c); }
+            for c in text.chars().take(256) {
+                self.panel.input_char(c);
+            }
         }
         true
     }
@@ -1206,19 +1538,40 @@ impl Pet {
     // ---- per-frame update --------------------------------------------------
 
     #[cfg(any(test, all(windows, not(feature = "portable"))))]
-    pub(crate) fn ocr_request_current(&self, id: u64, generation: u64, epoch: u64, image: &ClipImage) -> bool {
-        self.capture_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
+    pub(crate) fn ocr_request_current(
+        &self,
+        id: u64,
+        generation: u64,
+        epoch: u64,
+        image: &ClipImage,
+    ) -> bool {
+        self.capture_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == epoch
             && self.clips.get(id).is_some_and(|clip| {
-                clip.image_generation == generation && clip.image.as_ref() == Some(image) && self.ocr_allowed(clip)
+                clip.image_generation == generation
+                    && clip.image.as_ref() == Some(image)
+                    && self.ocr_allowed(clip)
             })
     }
 
     #[cfg(any(test, all(windows, not(feature = "portable"))))]
     pub(crate) fn restore_image_preview(&mut self, id: u64, generation: u64, flyout: bool) -> bool {
-        let active = if flyout { self.flyout_open() } else { self.embedded_panel_open() };
-        if !active || self.workbench.open || self.cat_picker.is_some()
-            || self.retained_ocr_text(id, generation, crate::clipboard::now_ts()).is_none()
-        { return false; }
+        let active = if flyout {
+            self.flyout_open()
+        } else {
+            self.embedded_panel_open()
+        };
+        if !active
+            || self.workbench.open
+            || self.cat_picker.is_some()
+            || self.app_manager.is_some()
+            || self
+                .retained_ocr_text(id, generation, crate::clipboard::now_ts())
+                .is_none()
+        {
+            return false;
+        }
         self.panel.focus_id(&self.clips, id);
         self.panel.selected_id(&self.clips) == Some(id)
     }
@@ -1227,7 +1580,8 @@ impl Pet {
     pub(crate) fn retained_ocr_text(&self, id: u64, generation: u64, now: u64) -> Option<&str> {
         let clip = self.clips.get(id)?;
         (clip.image_generation == generation && clip.image.is_some() && self.retained_at(clip, now))
-            .then_some(clip.ocr_text.as_deref()).flatten()
+            .then_some(clip.ocr_text.as_deref())
+            .flatten()
     }
 
     #[cfg(any(test, all(windows, not(feature = "portable"))))]
@@ -1238,7 +1592,8 @@ impl Pet {
 
     #[cfg(any(test, all(windows, not(feature = "portable"))))]
     pub(crate) fn ocr_allowed(&self, clip: &crate::clipboard::Clip) -> bool {
-        self.st.clip_capture && !clip.source.as_deref().is_some_and(|s| self.st.excludes(s))
+        self.st.clip_capture
+            && !clip.source.as_deref().is_some_and(|s| self.st.excludes(s))
             && self.retained_at(clip, crate::clipboard::now_ts())
     }
 
@@ -1249,7 +1604,9 @@ impl Pet {
     fn expire_history_at(clips: &mut ClipStore, days: u16, now: u64) {
         if days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
-            if clips.expire_before(cutoff) { clips.save_if_dirty(); }
+            if clips.expire_before(cutoff) {
+                clips.save_if_dirty();
+            }
         }
     }
 
@@ -1272,7 +1629,6 @@ impl Pet {
         self.paw_r = (self.paw_r - dt * 10.0).max(0.0);
         self.happy = (self.happy - dt / 1.8).max(0.0);
         self.squash = (self.squash - dt * 6.0).max(0.0);
-
 
         let idle_secs = (now - self.last_event).as_secs_f32();
         let sleep_target = if idle_secs > 75.0 { 1.0 } else { 0.0 };
@@ -1297,7 +1653,9 @@ impl Pet {
         // Affection starts at the end of an in-flight copy and precedes its queue.
         if let Some(elapsed) = &mut self.affection {
             *elapsed += dt;
-            if *elapsed >= self.cat_kind().affection_duration() { self.affection = None; }
+            if *elapsed >= self.cat_kind().affection_duration() {
+                self.affection = None;
+            }
         }
         if self.fish.is_none() && self.affection.is_none() && self.affection_pending {
             self.affection_pending = false;
@@ -1317,7 +1675,9 @@ impl Pet {
         let mut nom_now = false;
         if let Some((_, ft)) = &mut self.fish {
             let before = *ft;
-            if !fish_started { *ft += dt / duration; }
+            if !fish_started {
+                *ft += dt / duration;
+            }
             // The seventh illustrated pose opens the mouth. Eat here, then
             // finish the remaining satisfaction/recovery frames in the same
             // short cycle, rather than replaying a slow recovery afterwards.
@@ -1326,7 +1686,9 @@ impl Pet {
                 self.fish = None;
             }
         }
-        if nom_now { self.nom(); }
+        if nom_now {
+            self.nom();
+        }
 
         // particle physics
         for p in self.particles.iter_mut() {
@@ -1359,14 +1721,20 @@ impl Pet {
         let elapsed = t - self.blink_start;
         if (0.0..0.14).contains(&elapsed) {
             1.0 - ((elapsed / 0.07) - 1.0).abs()
-        } else { 0.0 }
+        } else {
+            0.0
+        }
     }
 
     fn hunter_frame(&self, t: f32) -> usize {
-        if let Some(elapsed) = self.affection { return self.cat_kind().affection_frame(elapsed); }
+        if let Some(elapsed) = self.affection {
+            return self.cat_kind().affection_frame(elapsed);
+        }
         self.cat_kind().frame(
             self.fish.as_ref().map(|(_, progress)| *progress),
-            self.happy, self.sleep, self.blink(t),
+            self.happy,
+            self.sleep,
+            self.blink(t),
         )
     }
 
@@ -1374,11 +1742,20 @@ impl Pet {
     /// scanning is needed on stable ticks; a change invalidates both presenters.
     fn visual_stamp(&self, t: f32) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.panel.cursor.and_then(|(x,y)| {
-            let (x,y)=self.cat_point(x,y);
-            render::companion_button_at(x,y)
-        }).hash(&mut h);
-        if let Some(picker) = &self.cat_picker { (picker.selected, picker.frame()).hash(&mut h); }
+        self.companion_controls_visible().hash(&mut h);
+        if let Some(manager) = &self.app_manager {
+            (manager.instance, manager.revision).hash(&mut h);
+        }
+        self.panel
+            .cursor
+            .and_then(|(x, y)| {
+                let (x, y) = self.cat_point(x, y);
+                render::companion_button_at(x, y)
+            })
+            .hash(&mut h);
+        if let Some(picker) = &self.cat_picker {
+            (picker.selected, picker.frame()).hash(&mut h);
+        }
         (
             self.hunter_frame(t),
             self.st.clip_capture,
@@ -1395,7 +1772,10 @@ impl Pet {
         ((self.squash * 100.0).round() as u32).hash(&mut h);
         if let Some((text, until)) = &self.toast {
             text.hash(&mut h);
-            (((until - t) / 0.4).clamp(0.0, 1.0) * 20.0).round().to_bits().hash(&mut h);
+            (((until - t) / 0.4).clamp(0.0, 1.0) * 20.0)
+                .round()
+                .to_bits()
+                .hash(&mut h);
         }
         if let Some((badge, progress)) = &self.fish {
             badge.letter.hash(&mut h);
@@ -1406,24 +1786,57 @@ impl Pet {
         }
         for p in &self.particles {
             std::mem::discriminant(&p.kind).hash(&mut h);
-            ((p.x * 2.0).round() as i32, (p.y * 2.0).round() as i32,
-                (p.life * 20.0).round() as i32, (p.spin * 8.0).round() as i32).hash(&mut h);
+            (
+                (p.x * 2.0).round() as i32,
+                (p.y * 2.0).round() as i32,
+                (p.life * 20.0).round() as i32,
+                (p.spin * 8.0).round() as i32,
+            )
+                .hash(&mut h);
         }
         if self.panel.open {
             let p = &self.panel;
-            (&p.query, &p.source, &p.tag_edit, p.scroll, p.sel, p.clear_armed,
-                p.expanded, p.view, p.ai_adding, self.clips.version()).hash(&mut h);
+            (
+                &p.query,
+                &p.source,
+                &p.tag_edit,
+                p.scroll,
+                p.sel,
+                p.clear_armed,
+                p.expanded,
+                p.view,
+                p.ai_adding,
+                self.clips.version(),
+            )
+                .hash(&mut h);
 
             #[cfg(all(windows, not(feature = "portable")))]
             p.ocr_status.hash(&mut h);
             p.tag_select_all.hash(&mut h);
-            (p.w.to_bits(), p.h.to_bits(), p.off.0.to_bits(), p.off.1.to_bits()).hash(&mut h);
-            p.cursor.map(|(x, y)| (x.to_bits(), y.to_bits())).hash(&mut h);
+            (
+                p.w.to_bits(),
+                p.h.to_bits(),
+                p.off.0.to_bits(),
+                p.off.1.to_bits(),
+            )
+                .hash(&mut h);
+            p.cursor
+                .map(|(x, y)| (x.to_bits(), y.to_bits()))
+                .hash(&mut h);
             self.panel_hint.hash(&mut h);
             ((t * 1.6).fract() < 0.65).hash(&mut h);
             if let Some(v) = &p.ai_view {
-                (v.editing, v.follow_tail, &v.title, &v.input, &v.hint,
-                    &v.rows, v.selected, v.scroll).hash(&mut h);
+                (
+                    v.editing,
+                    v.follow_tail,
+                    &v.title,
+                    &v.input,
+                    &v.hint,
+                    &v.rows,
+                    v.selected,
+                    v.scroll,
+                )
+                    .hash(&mut h);
             }
         }
         h.finish()
@@ -1461,7 +1874,8 @@ impl Pet {
         let (cx, cy) = ((sx + mx) * 0.5 + 8.0, sy.max(my) + 4.0);
         let u = 1.0 - ft;
         let x = u * u * sx + 2.0 * u * ft * cx + ft * ft * mx;
-        let (_, current_mouth_y) = kind.mouth(kind.frame(Some(ft * kind.catch_progress()), 0.0, 0.0, 0.0));
+        let (_, current_mouth_y) =
+            kind.mouth(kind.frame(Some(ft * kind.catch_progress()), 0.0, 0.0, 0.0));
         // A lowered head can cross the future capture arc. Stay below the
         // currently displayed mouth while retaining the authored endpoint.
         let y = (u * u * sy + 2.0 * u * ft * cy + ft * ft * my).max(current_mouth_y);
@@ -1470,7 +1884,7 @@ impl Pet {
         let dy = 2.0 * u * (cy - sy) + 2.0 * ft * (my - cy);
         let mut rot = dy.atan2(dx).to_degrees() - 180.0;
         rot += (ft * 14.0).sin() * 6.0; // swimming wiggle
-        // gulp: shrink as it disappears into the mouth
+                                        // gulp: shrink as it disappears into the mouth
         let scale = if ft > 0.82 {
             (1.0 - (ft - 0.82) / 0.18 * 0.85).max(0.15)
         } else {
@@ -1525,7 +1939,9 @@ impl Pet {
         };
 
         // Teach local affection and movement; entry buttons remain after onboarding.
-        let hint_text = self.show_hint().then(|| i18n::t(self.lang(), Msg::CompanionGuide));
+        let hint_text = self
+            .show_hint()
+            .then(|| i18n::t(self.lang(), Msg::CompanionGuide));
 
         let scene = Scene {
             cat_art: &self.cat_art,
@@ -1545,9 +1961,10 @@ impl Pet {
             fish,
             toast: toast_view,
             hotkey_hint: hint_text,
-            companion_controls: !self.panel.open,
-            companion_hover: self.panel.cursor.and_then(|(x,y)| {
-                let (x,y)=self.cat_point(x,y); render::companion_button_at(x,y)
+            companion_controls: self.companion_controls_visible(),
+            companion_hover: self.panel.cursor.and_then(|(x, y)| {
+                let (x, y) = self.cat_point(x, y);
+                render::companion_button_at(x, y)
             }),
             lang: self.lang(),
             origin: self.origin(),
@@ -1559,10 +1976,15 @@ impl Pet {
         }
         // A flyout-owned panel is drawn in its own window, not here.
         if self.panel.open && !self.flyout {
-            if let Some(picker) = &self.cat_picker {
+            if let Some(manager) = &self.app_manager {
+                let l = self.panel.layout();
+                manager.draw_scaled(pm, (l.card_x, l.card_y), self.lang(), density);
+            } else if let Some(picker) = &self.cat_picker {
                 let l = self.panel.layout();
                 picker.draw_scaled(pm, (l.card_x, l.card_y), self.lang(), density);
-            } else { render::draw_panel_scaled(pm, &self.build_panel_view(t), density); }
+            } else {
+                render::draw_panel_scaled(pm, &self.build_panel_view(t), density);
+            }
         }
     }
 
@@ -1584,7 +2006,9 @@ impl Pet {
 
     /// Explicit local silhouette click, never called by global input observation.
     pub fn pet(&mut self) {
-        if self.st.window_level == 2 { return; }
+        if self.st.window_level == 2 {
+            return;
+        }
         self.sleep = 0.;
         self.last_event = Instant::now();
         if self.affection.is_none() && self.fish.is_none() {
@@ -1596,34 +2020,47 @@ impl Pet {
 
     /// Tests the rendered character alpha, excluding panel and transparent space.
     pub fn cat_hit(&self, cx: f32, cy: f32) -> bool {
-        if self.st.window_level == 2
-            || (self.embedded_panel_open() && self.panel_hit(cx, cy)) { return false; }
+        if self.st.window_level == 2 || (self.embedded_panel_open() && self.panel_hit(cx, cy)) {
+            return false;
+        }
         let (x, mut y) = self.cat_point(cx, cy);
         let squash = 1. - 0.035 * self.squash;
         y = 232. + (y - 232.) / squash;
         self.cat_art.hit(self.hunter_frame(self.now_t()), x, y)
     }
     pub fn cat_press(&mut self, x: f32, y: f32) -> bool {
-        self.cat_press = self.cat_hit(x,y).then_some((x,y));
+        let (cx, cy) = self.cat_point(x, y);
+        if render::companion_button_at(cx, cy).is_some() {
+            self.cat_press = None;
+            return false;
+        }
+        self.cat_press = self.cat_hit(x, y).then_some((x, y));
         self.cat_press.is_some()
     }
     /// Input is logical window points, independent of cat scale and Retina density.
     pub fn cat_motion(&mut self, x: f32, y: f32) {
-        if self.cat_press.is_some_and(|(px,py)| (x-px).powi(2)+(y-py).powi(2)>9.) {
+        if self
+            .cat_press
+            .is_some_and(|(px, py)| (x - px).powi(2) + (y - py).powi(2) > 9.)
+        {
             self.cancel_cat_press();
         }
     }
-    pub fn cancel_cat_press(&mut self) { self.cat_press = None; }
+    pub fn cancel_cat_press(&mut self) {
+        self.cat_press = None;
+    }
     pub fn cat_release(&mut self, x: f32, y: f32) -> bool {
-        self.cat_motion(x,y);
-        let clicked = self.cat_press.take().is_some() && self.cat_hit(x,y);
-        if clicked { self.pet(); }
+        self.cat_motion(x, y);
+        let clicked = self.cat_press.take().is_some() && self.cat_hit(x, y);
+        if clicked {
+            self.pet();
+        }
         clicked
     }
 
     pub fn click_bounce(&mut self, cx: f32, cy: f32) {
-        let (ox,oy) = self.origin();
-        self.cat_release(ox + cx*self.scale(), oy + cy*self.scale());
+        let (ox, oy) = self.origin();
+        self.cat_release(ox + cx * self.scale(), oy + cy * self.scale());
     }
 
     pub fn cat_kind(&self) -> crate::cat::CatKind {
@@ -1652,15 +2089,375 @@ impl Pet {
         Ok(())
     }
 
+    fn managed_app_rows(&self) -> Vec<AppRow> {
+        let mut apps = self.st.managed_apps.clone();
+        for source in self
+            .st
+            .excluded_sources
+            .iter()
+            .map(String::as_str)
+            .chain(self.clips.sources())
+        {
+            if apps.len() >= app_manager::MAX_ROWS {
+                break;
+            }
+            if !apps
+                .iter()
+                .any(|app| crate::clipboard::eq_ci(&app.source, source))
+            {
+                apps.push(CaptureApp {
+                    source: source.to_owned(),
+                    name: source.to_owned(),
+                });
+            }
+        }
+        apps.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        apps.into_iter()
+            .map(|app| AppRow {
+                enabled: !self.st.excludes(&app.source),
+                app,
+            })
+            .collect()
+    }
+    pub fn app_manager_open(&self) -> bool {
+        self.app_manager.is_some()
+    }
+    pub fn open_app_manager(&mut self) {
+        if self.app_manager.is_some() {
+            return;
+        }
+        if self.cat_picker.is_some() {
+            self.close_cat_picker();
+        }
+        let previous_open = self.embedded_panel_open();
+        let previous_geometry = (
+            self.panel.w,
+            self.panel.h,
+            self.panel.off.0,
+            self.panel.off.1,
+        );
+        if self.flyout {
+            self.close_flyout();
+        }
+        self.workbench.open = false;
+        self.sync_workbench();
+        self.drag = None;
+        self.cancel_cat_press();
+        self.app_manager_serial = self.app_manager_serial.wrapping_add(1).max(1);
+        let mut manager = AppManager::new(self.app_manager_serial, self.managed_app_rows());
+        manager.previous_geometry = previous_geometry;
+        manager.previous_open = previous_open;
+        manager.undo = self
+            .app_capture_undo
+            .clone()
+            .filter(|_| self.app_capture_undo_available());
+        self.relayout(|p| {
+            p.panel.open = true;
+            p.panel.standalone = false;
+            p.panel.w = app_manager::WIDTH;
+            p.panel.h = app_manager::HEIGHT;
+        });
+        self.panel.cursor = None;
+        self.companion_hover = false;
+        self.companion_keyboard = false;
+        self.app_manager = Some(manager);
+        self.last_visual = None;
+        self.fit_panel = true;
+    }
+    fn close_app_manager(&mut self) {
+        if let Some(manager) = self.app_manager.take() {
+            self.app_catalog_pending = None;
+            self.app_catalog_request = None;
+            let (w, h, x, y) = manager.previous_geometry;
+            self.relayout(|p| {
+                p.panel.w = w;
+                p.panel.h = h;
+                p.panel.off = (x, y);
+                p.panel.open = manager.previous_open;
+                p.panel.standalone = false;
+            });
+            self.st.panel_w = w;
+            self.st.panel_h = h;
+            self.st.panel_off_x = x;
+            self.st.panel_off_y = y;
+            self.drag = None;
+            self.last_visual = None;
+        }
+    }
+    fn request_app_catalog(&mut self) {
+        let Some(manager) = self.app_manager.as_mut() else {
+            return;
+        };
+        if manager.mode != AppMode::Picker {
+            return;
+        }
+        self.app_catalog_serial = self.app_catalog_serial.wrapping_add(1).max(1);
+        self.app_catalog_pending = Some((manager.instance, self.app_catalog_serial));
+        self.app_catalog_request = Some(self.app_catalog_serial);
+        manager.status = app_manager::Status::Loading;
+        manager.notice = None;
+        manager.changed();
+        self.last_visual = None;
+    }
+    pub fn take_app_catalog_request(&mut self) -> Option<u64> {
+        self.app_catalog_request.take()
+    }
+    pub fn receive_app_catalog(&mut self, id: u64, result: Result<Vec<CaptureApp>, ()>) {
+        let Some(manager) = self.app_manager.as_ref() else {
+            return;
+        };
+        if manager.mode != AppMode::Picker
+            || self.app_catalog_pending != Some((manager.instance, id))
+        {
+            return;
+        }
+        self.app_catalog_pending = None;
+        let rows = result
+            .as_ref()
+            .ok()
+            .map(|apps| {
+                apps.iter()
+                    .take(app_manager::MAX_CATALOG)
+                    .cloned()
+                    .filter_map(CaptureApp::sanitized)
+                    .map(|app| AppRow {
+                        enabled: !self.st.excludes(&app.source),
+                        app,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let manager = self.app_manager.as_mut().unwrap();
+        manager.status = if result.is_ok() {
+            app_manager::Status::Ready
+        } else {
+            app_manager::Status::Failed
+        };
+        manager.replace_rows(rows);
+        self.last_visual = None;
+    }
+    pub fn app_manager_set_query(&mut self, value: String) {
+        if let Some(manager) = self.app_manager.as_mut() {
+            manager.set_query(value);
+            self.last_visual = None;
+        }
+    }
+    pub fn app_manager_action(&mut self, action: AppAction) {
+        if self.app_manager.is_none() {
+            if action == AppAction::Undo {
+                self.undo_app_capture();
+            }
+            return;
+        }
+        match action {
+            AppAction::None => {}
+            AppAction::Close => self.close_app_manager(),
+            AppAction::Add => {
+                let manager = self.app_manager.as_mut().unwrap();
+                if manager.mode != AppMode::Manage {
+                    return;
+                }
+                manager.set_mode(AppMode::Picker);
+                manager.replace_rows(Vec::new());
+                self.request_app_catalog();
+            }
+            AppAction::Refresh => self.request_app_catalog(),
+            AppAction::Back => {
+                self.app_catalog_pending = None;
+                self.app_catalog_request = None;
+                let rows = self.managed_app_rows();
+                let manager = self.app_manager.as_mut().unwrap();
+                manager.set_mode(AppMode::Manage);
+                manager.status = app_manager::Status::Ready;
+                manager.replace_rows(rows);
+            }
+            AppAction::Undo => {
+                if self
+                    .app_manager
+                    .as_ref()
+                    .is_some_and(|m| m.mode == AppMode::Manage)
+                {
+                    self.undo_app_capture();
+                }
+            }
+            AppAction::SetCapture { source, enabled } => {
+                if self.app_manager.as_ref().is_some_and(|m| {
+                    m.mode == AppMode::Manage
+                        && m.visible_rows()
+                            .iter()
+                            .any(|(_, r)| crate::clipboard::eq_ci(&r.app.source, &source))
+                }) {
+                    self.set_app_capture(&source, enabled);
+                }
+            }
+            AppAction::Choose(source) => {
+                let app = self
+                    .app_manager
+                    .as_ref()
+                    .filter(|m| m.mode == AppMode::Picker && m.status == app_manager::Status::Ready)
+                    .and_then(|m| {
+                        m.visible_rows()
+                            .into_iter()
+                            .find(|(_, r)| crate::clipboard::eq_ci(&r.app.source, &source))
+                    })
+                    .map(|(_, r)| r.app.clone());
+                let Some(app) = app else {
+                    return;
+                };
+                if !self.st.excludes(&source) && self.st.excluded_sources.len() >= 128 {
+                    self.app_manager.as_mut().unwrap().notice =
+                        Some(i18n::AppManagerText::ExclusionLimit);
+                    self.app_manager.as_mut().unwrap().changed();
+                    return;
+                }
+                if !self.st.remember_app(app) {
+                    self.app_manager.as_mut().unwrap().notice =
+                        Some(i18n::AppManagerText::MetadataLimit);
+                    self.app_manager.as_mut().unwrap().changed();
+                    return;
+                }
+                self.dirty = true;
+                self.set_app_capture(&source, false);
+                self.app_manager_action(AppAction::Back);
+            }
+            AppAction::ScrollTo(position) => self.app_manager.as_mut().unwrap().scroll_to(position),
+        }
+        self.last_visual = None;
+    }
+    pub fn app_capture_undo_available(&self) -> bool {
+        self.app_capture_undo
+            .as_ref()
+            .is_some_and(|undo| self.st.excludes(&undo.source) != undo.expected_enabled)
+    }
+    pub fn app_capture_feedback(&self) -> Option<(&str, bool)> {
+        self.app_capture_undo
+            .as_ref()
+            .filter(|_| self.app_capture_undo_available())
+            .map(|undo| (undo.source.as_str(), undo.expected_enabled))
+    }
+    fn sync_app_capture_ui(&mut self) {
+        self.panel.excluded_sources = self.st.excluded_sources.clone();
+        self.panel.capture_undo = self
+            .app_capture_feedback()
+            .map(|(source, enabled)| (source.to_owned(), enabled));
+        let rows = self.managed_app_rows();
+        let undo = self
+            .app_capture_undo
+            .clone()
+            .filter(|_| self.app_capture_undo_available());
+        if let Some(manager) = self.app_manager.as_mut() {
+            manager.undo = undo;
+            if manager.mode == AppMode::Manage {
+                manager.replace_rows(rows);
+            } else {
+                manager.changed();
+            }
+        }
+        self.last_visual = None;
+    }
+    pub fn set_app_capture(&mut self, source: &str, enabled: bool) {
+        self.set_app_capture_inner(source, enabled, true);
+    }
+    fn set_app_capture_inner(&mut self, source: &str, enabled: bool, remember_undo: bool) -> bool {
+        let was_enabled = !self.st.excludes(source);
+        if source.is_empty()
+            || source.len() > 1024
+            || (!enabled && was_enabled && self.st.excluded_sources.len() >= 128)
+        {
+            if let Some(manager) = self.app_manager.as_mut() {
+                manager.notice = Some(i18n::AppManagerText::ExclusionLimit);
+                manager.changed();
+            }
+            return false;
+        }
+        let existing = self
+            .st
+            .managed_apps
+            .iter()
+            .find(|app| crate::clipboard::eq_ci(&app.source, source))
+            .cloned();
+        let metadata = existing.or_else(|| {
+            CaptureApp {
+                source: source.to_owned(),
+                name: source.to_owned(),
+            }
+            .sanitized()
+        });
+        if let Some(app) = metadata {
+            self.st.remember_app(app);
+            self.dirty = true;
+        } else if was_enabled {
+            return false;
+        }
+        if enabled == was_enabled {
+            self.sync_app_capture_ui();
+            return false;
+        }
+        if enabled {
+            self.st
+                .excluded_sources
+                .retain(|s| !crate::clipboard::eq_ci(s, source));
+        } else {
+            self.st.excluded_sources.push(source.to_owned());
+        }
+        self.dirty = true;
+        #[cfg(any(not(windows), feature = "portable"))]
+        self.source_policy.update(source, &self.st.excluded_sources);
+        #[cfg(all(windows, not(feature = "portable")))]
+        self.capture_boundary.advance(&self.capture_epoch, 2);
+        if remember_undo {
+            self.app_capture_undo = Some(AppUndo {
+                source: source.to_owned(),
+                previous_enabled: was_enabled,
+                expected_enabled: enabled,
+            });
+        }
+        self.set_toast(i18n::source_status(self.lang(), source, !enabled), 2.0);
+        self.sync_app_capture_ui();
+        true
+    }
+    pub fn undo_app_capture(&mut self) -> bool {
+        let Some(undo) = self.app_capture_undo.take() else {
+            return false;
+        };
+        if !self.app_capture_undo_available_for(&undo) {
+            self.sync_app_capture_ui();
+            return false;
+        }
+        let changed = self.set_app_capture_inner(&undo.source, undo.previous_enabled, false);
+        self.sync_app_capture_ui();
+        changed
+    }
+    fn app_capture_undo_available_for(&self, undo: &AppUndo) -> bool {
+        self.st.excludes(&undo.source) != undo.expected_enabled
+    }
+
     pub fn open_cat_picker(&mut self) {
-        if self.cat_picker.is_some() { return; }
-        if self.flyout { self.close_flyout(); }
+        if self.app_manager.is_some() {
+            self.close_app_manager();
+        }
+        if self.cat_picker.is_some() {
+            return;
+        }
+        if self.flyout {
+            self.close_flyout();
+        }
         self.open_panel();
         let mut picker = crate::cat_picker::CatPicker::with_cached_assets(
-            self.cat_kind(), self.picker_assets.take());
+            self.cat_kind(),
+            self.picker_assets.take(),
+        );
         self.panel.cursor = None;
         picker.previous_size = (self.panel.w, self.panel.h);
-        self.relayout(|p| { p.panel.w = crate::cat_picker::WIDTH; p.panel.h = crate::cat_picker::HEIGHT; });
+        self.relayout(|p| {
+            p.panel.w = crate::cat_picker::WIDTH;
+            p.panel.h = crate::cat_picker::HEIGHT;
+        });
         self.cat_picker = Some(picker);
         self.last_visual = None;
         self.fit_panel = true;
@@ -1670,16 +2467,23 @@ impl Pet {
         if let Some(picker) = self.cat_picker.take() {
             let previous_size = picker.previous_size;
             self.picker_assets = Some(picker.into_assets());
-            self.relayout(|p| { p.panel.w = previous_size.0; p.panel.h = previous_size.1; });
+            self.relayout(|p| {
+                p.panel.w = previous_size.0;
+                p.panel.h = previous_size.1;
+            });
             self.dismiss_panel();
         }
     }
 
     pub fn privacy_sources(&self) -> Vec<String> {
         let mut sources = self.st.excluded_sources.clone();
-        sources.extend(self.clips.sources().into_iter()
-            .filter(|name| !name.is_empty() && name.len() <= 1024 && !self.st.excludes(name))
-            .map(str::to_owned));
+        sources.extend(
+            self.clips
+                .sources()
+                .into_iter()
+                .filter(|name| !name.is_empty() && name.len() <= 1024 && !self.st.excludes(name))
+                .map(str::to_owned),
+        );
         sources
     }
 
@@ -1711,18 +2515,38 @@ impl Pet {
             MenuAction::ToggleCapture,
             !self.st.clip_capture, // checked == capture is paused
         ));
+        m.push(MenuItem::leaf(
+            t(lang, Msg::MenuAppCapture),
+            MenuAction::OpenAppManager,
+            self.app_manager_open(),
+        ));
 
-        let sources = self.privacy_sources().into_iter().map(|name| {
-            let checked = self.st.excludes(&name);
-            MenuItem::leaf_enabled(name.clone(), MenuAction::ToggleExcludedSource(name), checked,
-                checked || self.st.excluded_sources.len() < 128)
-        }).collect::<Vec<_>>();
+        let sources = self
+            .privacy_sources()
+            .into_iter()
+            .map(|name| {
+                let checked = self.st.excludes(&name);
+                MenuItem::leaf_enabled(
+                    name.clone(),
+                    MenuAction::ToggleExcludedSource(name),
+                    checked,
+                    checked || self.st.excluded_sources.len() < 128,
+                )
+            })
+            .collect::<Vec<_>>();
         if !sources.is_empty() {
             m.push(MenuItem::parent(i18n::exclusion_title(lang), sources));
         }
-        let presets = [0, 1, 7, 30].into_iter().map(|days| MenuItem::leaf(
-            i18n::retention_label(lang, days), MenuAction::SetRetention(days),
-            self.st.retention_days == days)).collect();
+        let presets = [0, 1, 7, 30]
+            .into_iter()
+            .map(|days| {
+                MenuItem::leaf(
+                    i18n::retention_label(lang, days),
+                    MenuAction::SetRetention(days),
+                    self.st.retention_days == days,
+                )
+            })
+            .collect();
         m.push(MenuItem::parent(i18n::retention_title(lang), presets));
         m.push(MenuItem::leaf(
             t(lang, Msg::MenuAutoClose),
@@ -1749,7 +2573,11 @@ impl Pet {
         let size_items = radio_items(lang, &sizes, self.st.scale_idx, MenuAction::SetSize);
         m.push(MenuItem::parent(t(lang, Msg::MenuSize), size_items));
 
-        m.push(MenuItem::leaf(i18n::picker(self.lang(), i18n::PickerText::Title), MenuAction::OpenCatPicker, self.cat_picker.is_some()));
+        m.push(MenuItem::leaf(
+            i18n::picker(self.lang(), i18n::PickerText::Title),
+            MenuAction::OpenCatPicker,
+            self.cat_picker.is_some(),
+        ));
 
         // Sound submenu.
         let sounds = [Msg::SoundOff, Msg::SoundEvents];
@@ -1791,10 +2619,22 @@ impl Pet {
                 self.st.auto_update,
             ));
         }
-        m.push(MenuItem::leaf(t(lang, Msg::MenuAbout), MenuAction::About, false));
-        m.push(MenuItem::leaf(t(lang, Msg::MenuGithub), MenuAction::OpenGithub, false));
+        m.push(MenuItem::leaf(
+            t(lang, Msg::MenuAbout),
+            MenuAction::About,
+            false,
+        ));
+        m.push(MenuItem::leaf(
+            t(lang, Msg::MenuGithub),
+            MenuAction::OpenGithub,
+            false,
+        ));
         m.push(MenuEntry::Separator);
-        m.push(MenuItem::leaf(t(lang, Msg::MenuExit), MenuAction::Quit, false));
+        m.push(MenuItem::leaf(
+            t(lang, Msg::MenuExit),
+            MenuAction::Quit,
+            false,
+        ));
         m
     }
 
@@ -1812,24 +2652,19 @@ impl Pet {
 
                     Self::expire_history(&mut self.clips, days);
                     self.dirty = true;
-                    self.set_toast(format!("{} · {}", i18n::retention_title(self.lang()), i18n::retention_label(self.lang(), days)), 2.0);
+                    self.set_toast(
+                        format!(
+                            "{} · {}",
+                            i18n::retention_title(self.lang()),
+                            i18n::retention_label(self.lang(), days)
+                        ),
+                        2.0,
+                    );
                 }
             }
             MenuAction::ToggleExcludedSource(name) => {
-                if self.st.excludes(&name) {
-                    self.st.excluded_sources.retain(|s| !crate::clipboard::eq_ci(s, &name));
-                } else if !name.is_empty() && name.len() <= 1024 && self.st.excluded_sources.len() < 128 {
-                    self.st.excluded_sources.push(name.clone());
-
-                } else {
-                    return MenuOutcome::Handled;
-                }
-                self.dirty = true;
-                #[cfg(any(not(windows), feature = "portable"))]
-                self.source_policy.update(&name, &self.st.excluded_sources);
-                #[cfg(all(windows, not(feature = "portable")))]
-                self.capture_boundary.advance(&self.capture_epoch, 2);
-                self.set_toast(i18n::source_status(self.lang(), &name, self.st.excludes(&name)), 2.0);
+                let enabled = self.st.excludes(&name);
+                self.set_app_capture(&name, enabled);
             }
             MenuAction::TogglePanel => self.toggle_panel(),
             MenuAction::ToggleCapture => {
@@ -1839,6 +2674,7 @@ impl Pet {
             MenuAction::TogglePasteOnSelect => self.toggle_paste_on_select(),
             MenuAction::SetSize(i) => self.set_scale_idx(i),
             MenuAction::OpenCatPicker => self.open_cat_picker(),
+            MenuAction::OpenAppManager => self.open_app_manager(),
             MenuAction::SetSound(mode) => {
                 self.st.sound_mode = mode.min(1);
                 self.dirty = true;
@@ -1857,18 +2693,28 @@ impl Pet {
                 self.dirty = true;
             }
             MenuAction::ToggleAutoUpdate => {
-                if cfg!(feature = "store") { return MenuOutcome::Handled; }
+                if cfg!(feature = "store") {
+                    return MenuOutcome::Handled;
+                }
                 self.st.auto_update = !self.st.auto_update;
                 crate::update::set_enabled(self.st.auto_update);
                 self.dirty = true;
             }
             MenuAction::CycleHotkey => return MenuOutcome::ReregisterHotkey(self.cycle_hotkey()),
-            MenuAction::ToggleAutostart => return if cfg!(feature = "store") {
-                MenuOutcome::Handled
-            } else { MenuOutcome::ToggleAutostart },
-            MenuAction::InstallUpdate => return if cfg!(feature = "store") {
-                MenuOutcome::Handled
-            } else { MenuOutcome::InstallUpdate },
+            MenuAction::ToggleAutostart => {
+                return if cfg!(feature = "store") {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::ToggleAutostart
+                }
+            }
+            MenuAction::InstallUpdate => {
+                return if cfg!(feature = "store") {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::InstallUpdate
+                }
+            }
             MenuAction::About => return MenuOutcome::ShowAbout,
             MenuAction::OpenGithub => return MenuOutcome::OpenGithub,
             MenuAction::Quit => return MenuOutcome::Quit,
@@ -1907,13 +2753,25 @@ impl Pet {
     /// True when there are unsaved changes and enough time has elapsed that
     /// the platform should capture the window position and persist.
     pub fn should_autosave(&self) -> bool {
-        (self.dirty || self.clips.dirty || self.workbench.dirty) && self.last_save.elapsed().as_secs() >= 30
+        (self.dirty || self.clips.dirty || self.workbench.dirty)
+            && self.last_save.elapsed().as_secs() >= 30
     }
 
     /// Records the current window position and writes state to disk.
     pub fn save_pos(&mut self, x: i32, y: i32) {
-        self.st.pos_x = x;
-        self.st.pos_y = y;
+        self.save_pos_at_density(x, y, crate::viewport::Density::new(1.0));
+    }
+
+    /// Expanded settings canvases are temporary. Persist the cat anchor so a
+    /// restart with the modal closed does not move it; screen coordinates stay
+    /// physical on Retina while the modal origin remains logical.
+    pub fn save_pos_at_density(&mut self, x: i32, y: i32, density: crate::viewport::Density) {
+        let shift = if self.app_manager.is_some() {
+            let (ox, oy) = self.origin();
+            density.physical_shift((ox.round() as i32, oy.round() as i32))
+        } else { (0, 0) };
+        self.st.pos_x = x.saturating_add(shift.0);
+        self.st.pos_y = y.saturating_add(shift.1);
         self.st.has_pos = true;
         self.save();
     }

@@ -87,6 +87,7 @@ const CMD_LANG_EN: usize = 50;
 const CMD_LANG_KO: usize = 51;
 const CMD_WINLEVEL0: usize = 52; // 52 top, 53 normal, 54 hide
 const CMD_HOTKEY: usize = 55;
+const CMD_APP_MANAGER: usize = 64;
 
 fn wz(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -115,6 +116,8 @@ struct App {
     retry_capture: Option<(u32, u64)>,
     capture_worker: super::win_capture::Worker,
     output_worker: super::win_output::Worker,
+    app_catalog: super::app_catalog::AppCatalogWorker,
+    manager_active: bool,
     pending_output: Option<PendingOutput>,
     output_serial: u64,
     close_requested: bool,
@@ -128,6 +131,7 @@ struct App {
     drag_cursor: POINT,
     drag_win: (i32, i32),
     hover_tracking: bool,
+    hover_bridge: bool,
     pending_surrogate: Option<u16>,
     // win handles
     icon: HICON,
@@ -225,11 +229,14 @@ impl App {
     unsafe fn accessibility_key(&mut self, hwnd: HWND, key: u16, repeat: bool) -> bool {
         let ctrl = GetKeyState(0x11) < 0;
         let shift = GetKeyState(0x10) < 0;
+        if ctrl && key == 0x75 && !repeat && !self.pet.panel_open() { self.pet.set_companion_keyboard_controls(true); }
+        if key == 0x1b { self.pet.set_companion_keyboard_controls(false); }
         if GetKeyState(0x12) < 0 || GetKeyState(0x5b) < 0 || GetKeyState(0x5c) < 0 { return false; }
         let bridge = if hwnd == self.flyout_hwnd { &mut self.fly_accessibility } else { &mut self.accessibility };
         let Some(bridge) = bridge.as_mut() else { return false; };
         let (handled, command) = bridge.key(&self.pet, key, ctrl, shift, repeat);
         if let Some(command) = command {
+            if matches!(command, crate::accessibility::Command::Focus) && !self.pet.panel_open() { self.pet.set_companion_keyboard_controls(true); }
             let pick = self.pet.apply_accessibility_command(command);
             if hwnd == self.flyout_hwnd { self.after_flyout_action(pick); }
             else if let Some(pick) = pick { self.copy_back(pick); }
@@ -259,6 +266,7 @@ impl App {
             if matches!(command, crate::accessibility::Command::Focus | crate::accessibility::Command::SelectClip(_) | crate::accessibility::Command::BeginSearch | crate::accessibility::Command::BeginTags(_)) {
                 SetForegroundWindow(hwnd); SetFocus(hwnd);
             }
+            if matches!(command, crate::accessibility::Command::Focus) && !self.pet.panel_open() { self.pet.set_companion_keyboard_controls(true); }
             let pick = self.pet.apply_accessibility_command(command);
             if hwnd == self.flyout_hwnd { self.after_flyout_action(pick); }
             else if let Some(pick) = pick { self.copy_back(pick); }
@@ -448,6 +456,7 @@ impl App {
         if !matches!(vk, 0x77 | 0x79)
             || self.pet.workbench.open
             || self.pet.cat_picker.is_some()
+            || self.pet.app_manager_open()
             || self.pet.panel.tag_edit.is_some()
         {
             return false;
@@ -521,6 +530,9 @@ impl App {
 
     /// One frame. Returns true when a completed update requires a relaunch.
     fn tick(&mut self) -> bool {
+        unsafe { self.sync_app_manager(); self.poll_hover_bridge(); }
+        if let Some(id) = self.pet.take_app_catalog_request() { self.app_catalog.request(id); }
+        if let Some((id, result)) = self.app_catalog.poll() { self.pet.receive_app_catalog(id, result); }
         self.poll_captures();
         self.poll_ocr();
         self.poll_output();
@@ -607,7 +619,52 @@ impl App {
     /// put on screen, and adjusts focusability: the panel needs keyboard
     /// focus, the plain pet must never steal it. Move + resize + repaint go
     /// out as one atomic `UpdateLayeredWindow` (no flicker during drags).
+    /// Only a leave event from a genuinely hovered opaque pixel arms this
+    /// bridge. Transparent pixels stay click-through; no idle cursor polling.
+    unsafe fn cursor_in_client(&self) -> bool {
+        let mut point = cursor_pos();
+        let mut client: RECT = std::mem::zeroed();
+        ScreenToClient(self.hwnd, &mut point) != 0 && GetClientRect(self.hwnd, &mut client) != 0
+            && point.x >= client.left && point.x < client.right
+            && point.y >= client.top && point.y < client.bottom
+    }
+    fn clear_hover_bridge(&mut self) {
+        if self.hover_bridge {
+            self.hover_bridge = false;
+            self.pet.set_hover(false);
+            self.pet.clear_cursor();
+        }
+    }
+    unsafe fn poll_hover_bridge(&mut self) {
+        if self.hover_bridge && (self.close_requested || self.pet.panel_open()
+            || IsWindowVisible(self.hwnd) == 0 || !self.cursor_in_client()) {
+            self.clear_hover_bridge();
+        }
+    }
+
+    /// Settings never retain a pending paste. Transfer foreground from the
+    /// flyout to our companion before hiding it, without clipboard output.
+    unsafe fn sync_app_manager(&mut self) {
+        let open = self.pet.app_manager_open();
+        if open && !self.manager_active {
+            self.manager_active = true;
+            self.cancel_output(false);
+            self.paste_target = None;
+            self.pet.show_window();
+            self.apply_window_level();
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as isize));
+            SetForegroundWindow(self.hwnd);
+            SetFocus(self.hwnd);
+            if !self.flyout_hwnd.is_null() { ShowWindow(self.flyout_hwnd, SW_HIDE); }
+        } else if !open {
+            self.manager_active = false;
+            self.app_catalog.cancel_pending();
+        }
+    }
+
     unsafe fn apply_size(&mut self) {
+        self.sync_app_manager();
         self.reconcile_flyout();
         let fit = self.pet.take_fit_panel();
         let (w, h) = self.pet.canvas_size();
@@ -879,6 +936,7 @@ impl App {
     /// `copy_back` legitimately moves the foreground to the target off the
     /// still-visible flyout (pre-existing, not a regression of the reorder).
     unsafe fn after_flyout_action(&mut self, pick: Option<ClipPick>) {
+        if self.pet.app_manager_open() { self.sync_app_manager(); self.apply_size(); return; }
         if let Some(pick) = pick {
             self.copy_back(pick);
         }
@@ -1702,6 +1760,7 @@ unsafe fn create_context_menu(ms: &MenuSnapshot) -> HMENU {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     }
 
+    AppendMenuW(menu, MF_STRING, CMD_APP_MANAGER, wz(t(lang, Msg::MenuAppCapture)).as_ptr());
     AppendMenuW(
         menu,
         MF_STRING | chk(ms.panel_open),
@@ -1946,6 +2005,9 @@ unsafe fn open_menu(hwnd: HWND) {
                 });
             }
 
+            CMD_APP_MANAGER => {
+                with_app(|a| { a.pet.open_app_manager(); a.apply_size(); });
+            }
             CMD_PANEL => {
                 with_app(|a| {
                     a.paste_target = target;
@@ -2140,6 +2202,7 @@ unsafe fn open_ocr_preview(owner: HWND) -> bool {
             || !panel_open
             || a.pet.workbench.open
             || a.pet.cat_picker.is_some()
+            || a.pet.app_manager_open()
             || a.pet.panel.tag_edit.is_some()
         {
             return None;
@@ -2220,6 +2283,8 @@ unsafe fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_SYSKEYDOWN if wp == 0x79 && GetKeyState(0x12) >= 0 && with_app(|a| a.pet.panel_open() && a.ocr_key(wp as u16)).unwrap_or(false) => 0,
         WM_KEYDOWN if wp == 0x78 && open_ocr_preview(hwnd) => 0,
         WM_KEYDOWN => {
+            if wp == 0x0d && lp as usize & (1 << 30) != 0
+                && with_app(|a| a.pet.app_manager_open()).unwrap_or(false) { return 0; }
             if with_app(|a| a.accessibility_key(hwnd, wp as u16, lp as usize & (1 << 30) != 0)).unwrap_or(false) { return 0; }
             if with_app(|a| a.ocr_key(wp as u16)).unwrap_or(false) { return 0; }
             if paste_workbench_editor(hwnd, wp) {
@@ -2404,6 +2469,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (cx, cy) = a.client_xy(lp);
                 a.pet.set_cursor(cx, cy);
                 a.pet.cat_motion(cx, cy);
+                a.hover_bridge = false;
                 if !a.hover_tracking {
                     a.hover_tracking = true;
                     a.pet.set_hover(true);
@@ -2451,8 +2517,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => {
             with_app(|a| {
-                a.pet.set_hover(false);
-                a.pet.clear_cursor();
+                // Alpha gaps send WM_MOUSELEAVE even while the pointer stays
+                // inside our client. Preserve an existing real hover across
+                // that gap; the next bounded tick clears it on rectangle exit.
+                a.hover_bridge = a.hover_tracking && !a.pet.panel_open()
+                    && IsWindowVisible(hwnd) != 0 && a.cursor_in_client();
+                if !a.hover_bridge {
+                    a.pet.set_hover(false);
+                    a.pet.clear_cursor();
+                }
                 a.hover_tracking = false;
             });
             0
@@ -2522,6 +2595,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SYSKEYDOWN if wp == 0x79 && GetKeyState(0x12) >= 0 && with_app(|a| a.pet.panel_open() && a.ocr_key(wp as u16)).unwrap_or(false) => 0,
         WM_KEYDOWN if wp == 0x78 && open_ocr_preview(hwnd) => 0,
         WM_KEYDOWN => {
+            if wp == 0x0d && lp as usize & (1 << 30) != 0
+                && with_app(|a| a.pet.app_manager_open()).unwrap_or(false) { return 0; }
             if with_app(|a| a.accessibility_key(hwnd, wp as u16, lp as usize & (1 << 30) != 0)).unwrap_or(false) { return 0; }
             if with_app(|a| a.pet.embedded_panel_open()).unwrap_or(false)
                 && paste_workbench_editor(hwnd, wp) {
@@ -2549,6 +2624,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+        }
+        WM_KILLFOCUS => {
+            with_app(|a| { a.pet.set_companion_keyboard_controls(false); a.clear_hover_bridge(); });
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_RBUTTONUP => {
             open_menu(hwnd);
@@ -2606,6 +2685,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             RemoveClipboardFormatListener(hwnd);
             let ready = with_app(|a| {
                 a.close_requested = true;
+                a.clear_hover_bridge();
                 a.cancel_output(false);
                 a.retry_capture = None;
                 a.poll_captures();
@@ -2832,6 +2912,8 @@ pub fn run() {
             retry_capture: None,
             capture_worker,
             output_worker: super::win_output::Worker::default(),
+            app_catalog: super::app_catalog::AppCatalogWorker::new(),
+            manager_active: false,
             pending_output: None,
             output_serial: 0,
             close_requested: false,
@@ -2841,6 +2923,7 @@ pub fn run() {
             drag_cursor: POINT { x: 0, y: 0 },
             drag_win: (0, 0),
             hover_tracking: false,
+            hover_bridge: false,
             pending_surrogate: None,
             icon,
             taskbar_created: RegisterWindowMessageW(wz("TaskbarCreated").as_ptr()),
@@ -3030,6 +3113,11 @@ mod clipboard_tests {
             unsafe {
                 let menu = create_context_menu(&snapshot);
                 assert!(!menu.is_null());
+                assert_ne!(GetMenuState(menu, CMD_APP_MANAGER as u32, MF_BYCOMMAND), u32::MAX,
+                    "app capture manager remains available with empty history in {lang:?}");
+                let mut manager_label = [0u16; 128];
+                let size = GetMenuStringW(menu, CMD_APP_MANAGER as u32, manager_label.as_mut_ptr(), manager_label.len() as i32, MF_BYCOMMAND);
+                assert_eq!(String::from_utf16_lossy(&manager_label[..size as usize]), t(lang, Msg::MenuAppCapture));
                 assert_eq!(GetMenuState(menu, 56, MF_BYCOMMAND), u32::MAX,
                     "removed paste queue command must be absent in {lang:?}");
                 let found = (0..GetMenuItemCount(menu)).find(|&index| {

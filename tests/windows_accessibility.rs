@@ -94,6 +94,9 @@ impl Fixture {
         )
     }
     fn launch_with(clips: serde_json::Value, paste_on_select: bool) -> Self {
+        Self::launch_with_capture(clips, paste_on_select, false)
+    }
+    fn launch_with_capture(clips: serde_json::Value, paste_on_select: bool, capture: bool) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "clipcat-uia-{}-{}",
             std::process::id(),
@@ -106,7 +109,7 @@ impl Fixture {
         fs::write(
             directory.join("state.json"),
             json!({"onboarded":true,"auto_update":false,
-            "clip_capture":false,"retention_days":0,"sound_mode":0,"lang":"en",
+            "clip_capture":capture,"retention_days":0,"sound_mode":0,"lang":"en",
             "panel_autoclose":false,"paste_on_select":paste_on_select,"panel_view":0})
             .to_string(),
         )
@@ -443,6 +446,18 @@ unsafe fn pointer_click_element(hwnd: HWND, element: &IUIAutomationElement) {
     });
 }
 
+/// Ordinary mouse entry must not enable semantic keyboard mode as an AT Focus
+/// request would. Hover only an opaque pixel of our synthetic companion.
+unsafe fn hover_companion(hwnd: HWND, client: &Client) {
+    let rect = client.named("Pet the cat").CurrentBoundingRectangle().unwrap();
+    let point = (rect.top..rect.bottom).step_by(3).find_map(|y| {
+        (rect.left..rect.right).step_by(3).map(|x| POINT { x, y })
+            .find(|point| WindowFromPoint(*point) == hwnd)
+    }).expect("synthetic cat must have an unobstructed opaque hover point");
+    assert_ne!(SetCursorPos(point.x, point.y), 0);
+    client.typed("Clipboard", UIA_ButtonControlTypeId);
+}
+
 /// Keep the AT focus on the previous row until the actual pointer handler
 /// changes it. Calling element.SetFocus here would hide the pointer regression.
 unsafe fn pointer_click_and_type_z(hwnd: HWND, element: &IUIAutomationElement) {
@@ -569,6 +584,209 @@ unsafe fn clipboard_matches(owner: HWND, text: &str) -> bool {
     same
 }
 
+#[cfg(not(feature = "portable"))]
+#[test]
+fn app_manager_blocks_hidden_history_ocr_commands_and_preview() {
+    let Some(_desktop) = desktop_guard() else { return; };
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let _com = Com;
+        let image = clipcat::clip_image::ClipImage::from_pixmap(&tiny_skia::Pixmap::new(2, 2).unwrap()).unwrap();
+        let mut fixture = Fixture::launch_with(json!([{
+            "id":1,"text":"","source":"Synthetic","ts":1,"pinned":true,
+            "image":image,"ocr_text":"synthetic hidden OCR must not be copied"
+        }]), false);
+        let client = Client::new(fixture.main, fixture.child.id());
+        client.typed("Pet the cat", UIA_ButtonControlTypeId).SetFocus().unwrap();
+        invoke(&client.typed("Clipboard", UIA_ButtonControlTypeId));
+        invoke(&client.typed("App copy capture", UIA_ButtonControlTypeId));
+        client.typed("Search apps", UIA_EditControlTypeId);
+        let owner = ClipboardOwner::new();
+        let sentinel = owner.write("synthetic manager OCR output sentinel");
+        keyboard(fixture.main, VK_F8, 0x42);
+        keyboard(fixture.main, VK_F9, 0x43);
+        keyboard(fixture.main, VK_F10, 0x44);
+        thread::sleep(Duration::from_millis(160));
+        assert_eq!(GetClipboardSequenceNumber(), sentinel, "manager leaked cached hidden-history OCR text");
+        let popup = GetWindow(fixture.main, GW_ENABLEDPOPUP);
+        assert!(popup.is_null() || popup == fixture.main, "manager opened hidden-history OCR preview");
+        client.typed("Search apps", UIA_EditControlTypeId);
+        client.snapshot("app-manager-ocr-modal-guard");
+        fixture.close();
+    }
+}
+
+#[cfg(not(feature = "portable"))]
+#[test]
+fn pointer_hover_crosses_transparent_gap_to_icons_and_clears_on_exit() {
+    let Some(_desktop) = desktop_guard() else { return; };
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let _com = Com;
+        let mut fixture = Fixture::launch();
+        let client = Client::new(fixture.main, fixture.child.id());
+        let mut window: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(fixture.main, &mut window), 0);
+        let outside = POINT {
+            x: if window.left > GetSystemMetrics(SM_CXSCREEN) / 2 { 0 } else { GetSystemMetrics(SM_CXSCREEN) - 1 },
+            y: if window.top > GetSystemMetrics(SM_CYSCREEN) / 2 { 0 } else { GetSystemMetrics(SM_CYSCREEN) - 1 },
+        };
+        SetCursorPos(outside.x, outside.y);
+        let cat = client.named("Pet the cat");
+        wait("hover icons initially hidden", || client.find_in(&client.root, "Choose cat").is_none().then_some(()));
+        let rect = cat.CurrentBoundingRectangle().unwrap();
+        let opaque = (rect.top..rect.bottom).step_by(3).find_map(|y| {
+            (rect.left..rect.right).step_by(3).map(|x| POINT { x, y })
+                .find(|point| WindowFromPoint(*point) == fixture.main)
+        }).expect("synthetic cat must have an unobstructed opaque hover point");
+        SetCursorPos(opaque.x, opaque.y);
+        let icon = client.typed("Choose cat", UIA_ButtonControlTypeId);
+        let icon_bounds = icon.CurrentBoundingRectangle().unwrap();
+        let gap = POINT { x: (icon_bounds.left + icon_bounds.right) / 2, y: icon_bounds.bottom + 8 };
+        assert!(gap.x >= window.left && gap.x < window.right && gap.y >= window.top && gap.y < window.bottom);
+        assert_ne!(WindowFromPoint(gap), fixture.main, "the alpha gap must remain click-through");
+        SetCursorPos(gap.x, gap.y);
+        // Deliberately dwell beyond multiple UI ticks: the icon must remain
+        // reachable while the pointer traverses the transparent cat/icon gap.
+        thread::sleep(Duration::from_millis(160));
+        assert!(client.find_in(&client.root, "Choose cat").is_some(), "transparent gap retired an active local hover");
+        client.snapshot("companion-hover-alpha-gap");
+        pointer_click_element(fixture.main, &icon);
+        // Focusing a gallery control must not arm closed-companion keyboard
+        // visibility that would outlive the actual pointer hover.
+        client.typed("Birman", UIA_RadioButtonControlTypeId).SetFocus().unwrap();
+        invoke(&client.named("Close"));
+        SetCursorPos(outside.x, outside.y);
+        wait("rectangle exit hides hover controls", || {
+            (client.find_in(&client.root, "Choose cat").is_none()
+                && client.find_in(&client.root, "Clipboard").is_none()).then_some(())
+        });
+        client.snapshot("companion-hover-exit");
+        fixture.close();
+    }
+}
+
+#[test]
+fn app_manager_escape_returns_or_closes_after_one_press_with_assistive_focus() {
+    let Some(_desktop) = desktop_guard() else { return; };
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let _com = Com;
+        let mut fixture = Fixture::launch_with(json!([]), false);
+        let client = Client::new(fixture.main, fixture.child.id());
+        client.typed("Pet the cat", UIA_ButtonControlTypeId).SetFocus().unwrap();
+        invoke(&client.typed("Clipboard", UIA_ButtonControlTypeId));
+        invoke(&client.typed("App copy capture", UIA_ButtonControlTypeId));
+        let search = client.typed("Search apps", UIA_EditControlTypeId);
+        search.SetFocus().unwrap();
+        value(&search, "synthetic manager query");
+        keyboard(fixture.main, VK_ESCAPE, 0x01);
+        client.typed("Search clipboard history", UIA_EditControlTypeId);
+        assert!(client.find_in(&client.root, "Search apps").is_none());
+
+        invoke(&client.typed("App copy capture", UIA_ButtonControlTypeId));
+        invoke(&client.typed("Add app", UIA_ButtonControlTypeId));
+        client.typed("Back", UIA_ButtonControlTypeId);
+        let search = client.typed("Search apps", UIA_EditControlTypeId);
+        search.SetFocus().unwrap();
+        value(&search, "synthetic picker query");
+        keyboard(fixture.main, VK_ESCAPE, 0x01);
+        client.typed("Add app", UIA_ButtonControlTypeId);
+        assert!(client.find_in(&client.root, "Back").is_none());
+        let search = client.typed("Search apps", UIA_EditControlTypeId);
+        search.SetFocus().unwrap();
+        keyboard(fixture.main, VK_ESCAPE, 0x01);
+        client.typed("Search clipboard history", UIA_EditControlTypeId);
+        fixture.close();
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(fixture.directory.join("state.json")).unwrap()).unwrap();
+        assert!(state["excluded_sources"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn empty_history_discovers_running_app_and_changes_only_future_capture_with_undo() {
+    let Some(_desktop) = desktop_guard() else { return; };
+    unsafe {
+        use clipcat::i18n::{app_manager, source_capture_action, AppManagerText as M, Lang};
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let _com = Com;
+        // This known visible window belongs to the test process, not ClipCat.
+        // It has no title/text. Its executable identity is discoverable before
+        // the first synthetic clipboard write from this process.
+        let external = CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW,
+            0, 0, 80, 60, null_mut(), null_mut(), null_mut(), std::ptr::null());
+        assert!(!external.is_null());
+        struct Visible(HWND);
+        impl Drop for Visible { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
+        let _external = Visible(external);
+        ShowWindow(external, SW_SHOWNOACTIVATE);
+        let source = std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+        let mut fixture = Fixture::launch_with_capture(json!([]), false, true);
+        let client = Client::new(fixture.main, fixture.child.id());
+        client.typed("Pet the cat", UIA_ButtonControlTypeId).SetFocus().unwrap();
+        invoke(&client.typed("Clipboard", UIA_ButtonControlTypeId));
+        invoke(&client.typed(app_manager(Lang::En, M::Title), UIA_ButtonControlTypeId));
+        client.typed(app_manager(Lang::En, M::Search), UIA_EditControlTypeId);
+        assert!(client.find_in(&client.root, "uia-alpha 한글").is_none());
+        invoke(&client.typed(app_manager(Lang::En, M::Add), UIA_ButtonControlTypeId));
+        // Picker and manager have distinct editor identities. Wait for the
+        // visible transition before acquiring the new search provider.
+        client.typed(app_manager(Lang::En, M::Back), UIA_ButtonControlTypeId);
+        let search = client.typed(app_manager(Lang::En, M::Search), UIA_EditControlTypeId);
+        value(&search, &source);
+        client.typed(&source, UIA_ListItemControlTypeId);
+        // Keep the same Enter press held across Picker -> Manage. Repeats
+        // belong to the original Add gesture and must never enable capture.
+        assert_ne!(PostMessageW(fixture.main, WM_KEYDOWN, VK_RETURN as usize, (0x1c << 16) | 1), 0);
+        wait("picker retires after explicit add", || client.find_in(&client.root, app_manager(Lang::En, M::Back)).is_none().then_some(()));
+        for _ in 0..3 {
+            assert_ne!(PostMessageW(fixture.main, WM_KEYDOWN, VK_RETURN as usize, (0x1c << 16) | (1 << 30) | 1), 0);
+        }
+        assert_ne!(PostMessageW(fixture.main, WM_KEYUP, VK_RETURN as usize, ((0x1c_u32 << 16) | 0xc0000001) as isize), 0);
+        thread::sleep(Duration::from_millis(120));
+        let row = client.typed(&source, UIA_ListItemControlTypeId);
+        wait("newly added app starts excluded", || description(&row).contains(app_manager(Lang::En, M::DontCollect)).then_some(()));
+        client.snapshot("app-manager-added-without-copy");
+        let owner = ClipboardOwner::new();
+        owner.write("synthetic excluded before first copy");
+        assert_ne!(PostMessageW(fixture.main, WM_KEYDOWN, VK_RETURN as usize, (0x1c << 16) | 1), 0);
+        let row = client.typed(&source, UIA_ListItemControlTypeId);
+        wait("explicit capture enabled", || description(&row).contains(app_manager(Lang::En, M::Collect)).then_some(()));
+        for _ in 0..3 {
+            assert_ne!(PostMessageW(fixture.main, WM_KEYDOWN, VK_RETURN as usize, (0x1c << 16) | (1 << 30) | 1), 0);
+        }
+        assert_ne!(PostMessageW(fixture.main, WM_KEYUP, VK_RETURN as usize, ((0x1c_u32 << 16) | 0xc0000001) as isize), 0);
+        thread::sleep(Duration::from_millis(120));
+        assert!(description(&row).contains(app_manager(Lang::En, M::Collect)), "held Enter toggled the managed capture policy again");
+        owner.write("synthetic allowed first copy");
+        // Autosave is intentionally 30 seconds. Observe the live history here,
+        // then verify durable contents after a normal close instead of treating
+        // the initial on-disk fixture as the live store.
+        invoke(&client.typed(app_manager(Lang::En, M::Close), UIA_ButtonControlTypeId));
+        client.typed("synthetic allowed first copy", UIA_ListItemControlTypeId);
+        assert!(client.find_in(&client.root, "synthetic excluded before first copy").is_none());
+        invoke(&client.typed(app_manager(Lang::En, M::Title), UIA_ButtonControlTypeId));
+        let row = client.typed(&source, UIA_ListItemControlTypeId);
+        invoke(&client.child_named(&row, source_capture_action(Lang::En, false)));
+        let row = client.typed(&source, UIA_ListItemControlTypeId);
+        wait("capture off leaves existing history", || description(&row).contains(app_manager(Lang::En, M::DontCollect)).then_some(()));
+        owner.write("synthetic excluded after history exists");
+        invoke(&client.typed(app_manager(Lang::En, M::Undo), UIA_ButtonControlTypeId));
+        let row = client.typed(&source, UIA_ListItemControlTypeId);
+        wait("undo restores capture", || description(&row).contains(app_manager(Lang::En, M::Collect)).then_some(()));
+        owner.write("synthetic allowed after undo");
+        client.snapshot("app-manager-undo");
+        invoke(&client.typed(app_manager(Lang::En, M::Close), UIA_ButtonControlTypeId));
+        client.typed("synthetic allowed after undo", UIA_ListItemControlTypeId);
+        client.typed("synthetic allowed first copy", UIA_ListItemControlTypeId);
+        assert!(client.find_in(&client.root, "synthetic excluded after history exists").is_none());
+        fixture.close();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(fixture.directory.join("clips.json")).unwrap()).unwrap();
+        let saved: Vec<_> = data["clips"].as_array().unwrap().iter().map(|clip| clip["text"].as_str().unwrap()).collect();
+        assert_eq!(saved, ["synthetic allowed after undo", "synthetic allowed first copy"]);
+    }
+}
+
 #[test]
 fn shipping_uia_provider_exposes_and_operates_gallery_history_search_and_tags() {
     let Some(_desktop) = desktop_guard() else {
@@ -591,6 +809,16 @@ fn shipping_uia_provider_exposes_and_operates_gallery_history_search_and_tags() 
         DestroyWindow(lease);
         let owner = ClipboardOwner::new();
         let sentinel = owner.write("synthetic UIA selection sentinel");
+        let mut bounds: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(fixture.main, &mut bounds), 0);
+        SetCursorPos(bounds.right + 20, bounds.bottom + 20);
+        client.named("Pet the cat");
+        wait("idle companion icons hidden", || {
+            (client.find_in(&client.root, "Choose cat").is_none()
+                && client.find_in(&client.root, "Clipboard").is_none()).then_some(())
+        });
+        client.snapshot("companion-idle-hidden-controls");
+        client.typed("Pet the cat", UIA_ButtonControlTypeId).SetFocus().unwrap();
         let choose = client.typed("Choose cat", UIA_ButtonControlTypeId);
         assert_eq!(
             choose.CurrentControlType().unwrap(),
@@ -747,6 +975,7 @@ fn shipping_uia_provider_exposes_and_operates_gallery_history_search_and_tags() 
         invoke(&client.named("언어"));
         client.named("Search clipboard history");
         invoke(&client.named("Close"));
+        client.typed("Pet the cat", UIA_ButtonControlTypeId).SetFocus().unwrap();
         client.typed("Clipboard", UIA_ButtonControlTypeId);
         #[cfg(not(feature = "portable"))]
         native_flyout_paste(&mut fixture);
@@ -782,6 +1011,7 @@ fn focused_editor_selection_delete_paste_and_held_clear_confirmation_follow_keyb
         let mut fixture = Fixture::launch();
         let client = Client::new(fixture.main, fixture.child.id());
         let owner = ClipboardOwner::new();
+        hover_companion(fixture.main, &client);
         pointer_click_element(fixture.main, &client.typed("Clipboard", UIA_ButtonControlTypeId));
         let search = client.named("Search clipboard history");
         pointer_click_and_type_z(fixture.main, &search);
@@ -1015,6 +1245,7 @@ fn history_scrollbar_range_value_changes_the_visible_page() {
             .collect::<Vec<_>>();
         let mut fixture = Fixture::launch_with(json!(clips), false);
         let client = Client::new(fixture.main, fixture.child.id());
+        client.typed("Pet the cat", UIA_ButtonControlTypeId).SetFocus().unwrap();
         invoke(&client.typed("Clipboard", UIA_ButtonControlTypeId));
         client.named("synthetic UIA scroll 00");
         let scrollbar = client.named("Scroll clipboard history");

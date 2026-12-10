@@ -4,7 +4,7 @@
 use crate::{
     cat::CatKind,
     clipboard::Clip,
-    i18n::{self, AccessibilityText as A, Msg, PickerText},
+    i18n::{self, AccessibilityText as A, AppManagerText as M, Msg, PickerText},
     panel::{self, NavKey},
     pet::Pet,
 };
@@ -53,6 +53,15 @@ pub enum Command {
     PetCat,
     OpenGallery,
     OpenHistory,
+    OpenAppManager,
+    AppPicker,
+    AppRefresh,
+    AppUndo,
+    AppSetCapture { source: String, enabled: bool },
+    AppChoose(String),
+    AppSelect(String),
+    AppScrollTo { position: usize },
+    SetSourceCapture(u64, String, bool),
     SelectCat(CatKind),
     Preview(u8),
     ApplyCat,
@@ -79,6 +88,7 @@ pub enum Command {
 
 #[derive(Clone)]
 struct Editor {
+    manager: bool,
     id: Option<u64>,
     value: String,
     run: NodeId,
@@ -102,15 +112,39 @@ struct EditorOverlay {
     text_y: f32,
     placeholder: bool,
     tags: bool,
+    manager: bool,
     selected: Option<panel::Rect>,
     caret: panel::Rect,
     raster: Option<EditorRaster>,
 }
 impl EditorOverlay {
     fn new(pet: &Pet, editor: &Editor, anchor: usize, focus: usize) -> Option<Self> {
-        let mut layout = crate::render::editor_text_layout(&pet.panel, Some(focus));
+        let manager_layout = |caret| {
+            let l = pet.panel.active_layout();
+            crate::render::single_line_text_layout(
+                &editor.value,
+                panel::Rect {
+                    x: l.card_x + 24.0,
+                    y: l.card_y + 112.0,
+                    w: 372.0,
+                    h: 21.0,
+                },
+                l.card_x + 24.0,
+                l.card_y + 115.0,
+                Some(caret),
+            )
+        };
+        let mut layout = if editor.manager {
+            manager_layout(focus)
+        } else {
+            crate::render::editor_text_layout(&pet.panel, Some(focus))
+        };
         if anchor != focus && (anchor < layout.start || anchor > layout.end) {
-            let alternative = crate::render::editor_text_layout(&pet.panel, Some(anchor));
+            let alternative = if editor.manager {
+                manager_layout(anchor)
+            } else {
+                crate::render::editor_text_layout(&pet.panel, Some(anchor))
+            };
             if focus >= alternative.start && focus <= alternative.end {
                 layout = alternative;
             }
@@ -132,14 +166,18 @@ impl EditorOverlay {
         let placeholder = editor.value.is_empty();
         let text = if placeholder {
             crate::sysfont::truncate_to_width(
-                i18n::t(
-                    pet.lang(),
-                    if editor.id.is_some() {
-                        Msg::TagEditHint
-                    } else {
-                        Msg::SearchHint
-                    },
-                ),
+                if editor.manager {
+                    i18n::app_manager(pet.lang(), M::Search)
+                } else {
+                    i18n::t(
+                        pet.lang(),
+                        if editor.id.is_some() {
+                            Msg::TagEditHint
+                        } else {
+                            Msg::SearchHint
+                        },
+                    )
+                },
                 crate::render::EDITOR_FONT,
                 (viewport.w - 6.0).max(0.0),
             )
@@ -164,6 +202,7 @@ impl EditorOverlay {
             text_y: layout.text_y,
             placeholder,
             tags: editor.id.is_some(),
+            manager: editor.manager,
             selected,
             caret,
             raster: None,
@@ -186,7 +225,9 @@ impl EditorOverlay {
         let Some(mut image) = tiny_skia::Pixmap::new(w as u32, h as u32) else {
             return false;
         };
-        let (r, g, b) = if self.tags {
+        let (r, g, b) = if self.manager {
+            (255, 255, 255)
+        } else if self.tags {
             (225, 238, 253)
         } else {
             (243, 240, 235)
@@ -237,7 +278,7 @@ impl Editor {
         }
     }
     fn limit(&self) -> usize {
-        if self.id.is_some() {
+        if self.manager || self.id.is_some() {
             256
         } else {
             60
@@ -337,6 +378,10 @@ impl Snapshot {
 /// its node IDs. Allocated IDs are never recycled during the window lifetime.
 pub struct Model {
     ids: BTreeMap<(u64, u8), NodeId>,
+    capture_ids: BTreeMap<u64, (String, [NodeId; 2])>,
+    app_ids: BTreeMap<(String, u8), NodeId>,
+    manager_editor: Option<(u64, bool, NodeId, NodeId)>,
+    policy_undo: Option<(Option<u64>, String, bool, NodeId)>,
     next_id: u64,
     focus: NodeId,
     active: bool,
@@ -359,6 +404,10 @@ impl Default for Model {
     fn default() -> Self {
         Self {
             ids: BTreeMap::new(),
+            capture_ids: BTreeMap::new(),
+            app_ids: BTreeMap::new(),
+            manager_editor: None,
+            policy_undo: None,
             next_id: 1000,
             focus: ROOT,
             active: false,
@@ -613,6 +662,45 @@ impl Model {
             id
         })
     }
+    fn app_id(&mut self, source: &str, slot: u8) -> NodeId {
+        *self
+            .app_ids
+            .entry((source.to_owned(), slot))
+            .or_insert_with(|| {
+                let id = NodeId(self.next_id);
+                self.next_id += 1;
+                id
+            })
+    }
+    /// A surviving clip can acquire a new source when its content is copied
+    /// again. Bind explicit privacy actions to both source and direction.
+    fn capture_action_id(&mut self, clip: u64, source: &str, enabled: bool) -> NodeId {
+        if !self.capture_ids.get(&clip).is_some_and(|(old, _)| crate::clipboard::eq_ci(old, source)) {
+            let ids = [NodeId(self.next_id), NodeId(self.next_id + 1)];
+            self.next_id += 2;
+            self.capture_ids.insert(clip, (source.to_owned(), ids));
+        }
+        self.capture_ids[&clip].1[usize::from(enabled)]
+    }
+    fn policy_undo_id(&mut self, pet: &Pet) -> Option<NodeId> {
+        let Some((source, enabled)) = &pet.panel.capture_undo else {
+            self.policy_undo = None;
+            return None;
+        };
+        let instance = pet.app_manager.as_ref().map(|manager| manager.instance);
+        if self
+            .policy_undo
+            .as_ref()
+            .is_none_or(|(old_instance, old_source, old_enabled, _)| {
+                *old_instance != instance || old_source != source || old_enabled != enabled
+            })
+        {
+            let id = NodeId(self.next_id);
+            self.next_id += 1;
+            self.policy_undo = Some((instance, source.clone(), *enabled, id));
+        }
+        self.policy_undo.as_ref().map(|(_, _, _, id)| *id)
+    }
     pub fn update(&mut self, pet: &Pet, surface: Surface) -> TreeUpdate {
         let snapshot = self.snapshot(pet, surface);
         self.reconcile_focus(pet, surface, &snapshot);
@@ -653,7 +741,9 @@ impl Model {
         {
             0
         } else if panel_visible {
-            if pet.cat_picker.is_some() {
+            if pet.app_manager_open() {
+                4
+            } else if pet.cat_picker.is_some() {
                 2
             } else {
                 3
@@ -672,7 +762,7 @@ impl Model {
             }
             self.context = Some(context);
         }
-        if !snapshot.focus.contains_key(&self.focus) {
+        if self.focus == ROOT || !snapshot.focus.contains_key(&self.focus) {
             if !self.active {
                 self.editing = false;
             }
@@ -730,6 +820,13 @@ impl Model {
         )
             .hash(&mut h);
         pet.st.clip_capture.hash(&mut h);
+        pet.companion_controls_visible().hash(&mut h);
+        pet.st.excluded_sources.hash(&mut h);
+        p.capture_undo.hash(&mut h);
+        pet.app_manager
+            .as_ref()
+            .map(|manager| (manager.instance, manager.revision))
+            .hash(&mut h);
         for value in [p.w, p.h, p.off.0, p.off.1, pet.scale()] {
             value.to_bits().hash(&mut h);
         }
@@ -783,8 +880,11 @@ impl Model {
                     (Action::Decrement, _) => current - 1.0,
                     _ => return None,
                 };
-                return Some(Command::ScrollTo {
-                    position: value.round().clamp(0.0, max) as usize,
+                let position = value.round().clamp(0.0, max) as usize;
+                return Some(if id == NodeId(208) {
+                    Command::AppScrollTo { position }
+                } else {
+                    Command::ScrollTo { position }
                 });
             }
         }
@@ -869,7 +969,7 @@ impl Model {
             .nodes
             .iter()
             .map(|(id, _)| *id)
-            .filter(|id| snapshot.focus.contains_key(id))
+            .filter(|id| *id != ROOT && snapshot.focus.contains_key(id))
             .collect();
         if ids.is_empty() {
             return None;
@@ -968,7 +1068,7 @@ impl Model {
             return (false, None);
         }
         let snapshot = self.snapshot(pet, surface);
-        let Some((_, node)) = snapshot
+        let Some((id, node)) = snapshot
             .nodes
             .iter()
             .find(|(id, node)| *id == self.focus && node.role() == Role::Slider)
@@ -989,8 +1089,14 @@ impl Model {
         };
         (
             true,
-            Some(Command::ScrollTo {
-                position: value.clamp(0.0, max) as usize,
+            Some(if *id == NodeId(208) {
+                Command::AppScrollTo {
+                    position: value.clamp(0.0, max) as usize,
+                }
+            } else {
+                Command::ScrollTo {
+                    position: value.clamp(0.0, max) as usize,
+                }
             }),
         )
     }
@@ -1094,6 +1200,7 @@ impl Model {
                 .map(|clip| clip.id)
                 .collect();
             self.ids.retain(|(id, _), _| history.contains(id));
+            self.capture_ids.retain(|id, _| history.contains(id));
             self.revisions = Some(revisions);
         }
         let lang = pet.lang();
@@ -1115,6 +1222,8 @@ impl Model {
         if !visible {
             return s;
         }
+        s.nodes[0].1.add_action(Action::Focus);
+        s.focus.insert(ROOT, Command::Focus);
         if visible {
             if let Some(status) = pet.accessibility_status() {
                 let mut node = Node::new(Role::Status);
@@ -1129,20 +1238,23 @@ impl Model {
         };
         if !panel_visible {
             if surface == Surface::Companion && pet.window_level() != 2 && !pet.panel_open() {
-                for (index, (x, w)) in crate::render::COMPANION_BUTTONS.into_iter().enumerate() {
-                    let (label, command) = if index == 0 {
-                        (Msg::CompanionChoose, Command::OpenGallery)
-                    } else {
-                        (Msg::CompanionClipboard, Command::OpenHistory)
-                    };
-                    let scale = pet.scale();
-                    s.button(
-                        ROOT,
-                        NodeId(2 + index as u64),
-                        i18n::t(lang, label),
-                        bounds(x * scale, 6.0 * scale, w * scale, 30.0 * scale),
-                        command,
-                    );
+                if pet.companion_controls_visible() {
+                    for (index, (x, w)) in crate::render::COMPANION_BUTTONS.into_iter().enumerate()
+                    {
+                        let (label, command) = if index == 0 {
+                            (Msg::CompanionChoose, Command::OpenGallery)
+                        } else {
+                            (Msg::CompanionClipboard, Command::OpenHistory)
+                        };
+                        let scale = pet.scale();
+                        s.button(
+                            ROOT,
+                            NodeId(2 + index as u64),
+                            i18n::t(lang, label),
+                            bounds(x * scale, 6.0 * scale, w * scale, 30.0 * scale),
+                            command,
+                        );
+                    }
                 }
                 s.button(
                     ROOT,
@@ -1160,6 +1272,221 @@ impl Model {
             return s;
         }
         let l = pet.panel.active_layout();
+        if let Some(manager) = &pet.app_manager {
+            if surface != Surface::Companion {
+                return s;
+            }
+            let picker = manager.mode == crate::app_manager::Mode::Picker;
+            let layout = manager.layout();
+            let rect =
+                |b: crate::app_manager::Bounds| bounds(l.card_x + b.x, l.card_y + b.y, b.w, b.h);
+            for (id, b, label, command) in [
+                (201, layout.close, M::Close, Command::Close),
+                (202, layout.add, M::Add, Command::AppPicker),
+                (203, layout.refresh, M::Refresh, Command::AppRefresh),
+                (204, layout.back, M::Back, Command::Navigation(NavKey::Esc)),
+                (205, layout.undo, M::Undo, Command::AppUndo),
+            ] {
+                let shown = match id {
+                    202 => !picker,
+                    203 | 204 => picker,
+                    205 => !picker && manager.undo.is_some(),
+                    _ => true,
+                };
+                if shown {
+                    let id = if id == 205 {
+                        self.policy_undo_id(pet)
+                    } else {
+                        Some(NodeId(id))
+                    };
+                    let Some(id) = id else {
+                        continue;
+                    };
+                    s.button(ROOT, id, i18n::app_manager(lang, label), rect(b), command);
+                }
+            }
+            if self
+                .manager_editor
+                .as_ref()
+                .is_none_or(|(instance, old_picker, _, _)| {
+                    *instance != manager.instance || *old_picker != picker
+                })
+            {
+                let id = NodeId(self.next_id);
+                let run = NodeId(self.next_id + 1);
+                self.next_id += 2;
+                self.manager_editor = Some((manager.instance, picker, id, run));
+                self.app_ids.clear();
+            }
+            let (_, _, id, run) = self.manager_editor.unwrap();
+            let len = manager.query.chars().count();
+            let (anchor, focus) = self
+                .selection
+                .as_ref()
+                .filter(|(key, text, _, _)| *key == id && text == &manager.query)
+                .map(|(_, _, a, b)| (*a, *b))
+                .unwrap_or(if manager.query_select_all {
+                    (0, len)
+                } else {
+                    (len, len)
+                });
+            let mut node = Node::new(Role::SearchInput);
+            node.set_label(i18n::app_manager(lang, M::Search));
+            node.set_value(manager.query.as_str());
+            node.set_bounds(rect(layout.search));
+            for action in [
+                Action::SetValue,
+                Action::SetTextSelection,
+                Action::ReplaceSelectedText,
+            ] {
+                node.add_action(action);
+            }
+            node.set_text_selection(TextSelection {
+                anchor: TextPosition {
+                    node: run,
+                    character_index: anchor,
+                },
+                focus: TextPosition {
+                    node: run,
+                    character_index: focus,
+                },
+            });
+            s.add(ROOT, id, node, None, Some(Command::BeginSearch));
+            let mut text = Node::new(Role::TextRun);
+            text.set_value(manager.query.as_str());
+            text.set_character_lengths(
+                manager
+                    .query
+                    .chars()
+                    .map(|c| c.len_utf8() as u8)
+                    .collect::<Vec<_>>(),
+            );
+            text.set_bounds(rect(layout.search));
+            s.add(id, run, text, None, None);
+            s.editors.insert(
+                id,
+                Editor {
+                    manager: true,
+                    id: None,
+                    value: manager.query.clone(),
+                    run,
+                    selection: (anchor, focus),
+                },
+            );
+            let rows = manager.filtered_rows();
+            let max = rows.len().saturating_sub(crate::app_manager::ROWS);
+            let mut list = Node::new(Role::ListBox);
+            list.set_label(i18n::app_manager(lang, M::Title));
+            list.set_bounds(rect(layout.list));
+            list.set_scroll_y_min(0.0);
+            list.set_scroll_y_max(max as f64);
+            list.set_scroll_y(manager.scroll as f64);
+            if manager.scroll > 0 {
+                list.add_action(Action::ScrollUp);
+            }
+            if manager.scroll < max {
+                list.add_action(Action::ScrollDown);
+            }
+            s.add(ROOT, NodeId(206), list, None, None);
+            if max > 0 {
+                s.scrollbar(
+                    NodeId(208),
+                    i18n::app_manager(lang, M::Title),
+                    bounds(
+                        l.card_x + layout.list.x + layout.list.w - 4.0,
+                        l.card_y + layout.list.y,
+                        3.5,
+                        layout.list.h,
+                    ),
+                    manager.scroll,
+                    max,
+                    crate::app_manager::ROWS,
+                );
+            }
+            let current: BTreeSet<_> = manager
+                .rows()
+                .iter()
+                .map(|row| row.app.source.as_str())
+                .collect();
+            self.app_ids
+                .retain(|(source, _), _| current.contains(source.as_str()));
+            for (slot, (index, row)) in manager.visible_rows().into_iter().enumerate() {
+                let Some(b) = layout.rows.get(slot).copied() else {
+                    break;
+                };
+                let source = row.app.source.as_str();
+                let id = self.app_id(source, 0);
+                let mut node = Node::new(Role::ListBoxOption);
+                node.set_label(summary(&row.app.name));
+                node.set_description(format!(
+                    "{} · {}",
+                    summary(source),
+                    i18n::app_manager(
+                        lang,
+                        if row.enabled {
+                            M::Collect
+                        } else {
+                            M::DontCollect
+                        }
+                    )
+                ));
+                node.set_selected(index == manager.sel);
+                node.set_position_in_set(index + 1);
+                node.set_size_of_set(rows.len());
+                node.set_bounds(rect(b));
+                s.add(
+                    NodeId(206),
+                    id,
+                    node,
+                    Some(Command::AppSelect(source.into())),
+                    Some(Command::AppSelect(source.into())),
+                );
+                let action_id = self.app_id(source, if picker { 1 } else if row.enabled { 3 } else { 2 });
+                let command = if picker {
+                    Command::AppChoose(source.into())
+                } else {
+                    Command::AppSetCapture {
+                        source: source.into(),
+                        enabled: !row.enabled,
+                    }
+                };
+                let label = if picker {
+                    i18n::app_manager(lang, M::Add)
+                } else {
+                    i18n::source_capture_action(lang, !row.enabled)
+                };
+                let action_width = if rows.len() > crate::app_manager::ROWS { 100.0 } else { 104.0 };
+                let action_bounds = bounds(l.card_x + 300.0, l.card_y + b.y, action_width, b.h);
+                if picker && manager.status != crate::app_manager::Status::Ready {
+                    let mut node = Node::new(Role::Button);
+                    node.set_label(label);
+                    node.set_bounds(action_bounds);
+                    node.set_disabled();
+                    s.add(id, action_id, node, None, None);
+                } else {
+                    s.button(id, action_id, label, action_bounds, command);
+                }
+                // The row describes the current policy. Its child names the
+                // next explicit command, so expose Invoke, not an oppositely
+                // labelled pressed toggle (which UIA omits from InvokePattern).
+            }
+            let status = manager.status_text(lang);
+            if !status.is_empty() {
+                let mut node = Node::new(Role::Status);
+                node.set_label(status);
+                node.set_live(accesskit::Live::Polite);
+                node.set_bounds(bounds(l.card_x + 16.0, l.card_y + 354.0, 290.0, 30.0));
+                s.add(ROOT, NodeId(207), node, None, None);
+            }
+            s.label(
+                NodeId(210),
+                i18n::app_manager(lang, if picker { M::PickerHint } else { M::Hint }),
+                bounds(l.card_x + 16.0, l.card_y + 46.0, 388.0, 22.0),
+            );
+            return s;
+        }
+        self.manager_editor = None;
+        self.app_ids.clear();
         if let Some(picker) = &pet.cat_picker {
             for (index, kind) in CatKind::ALL.into_iter().enumerate() {
                 let mut node = Node::new(Role::RadioButton);
@@ -1321,6 +1648,7 @@ impl Model {
                 (len, len)
             });
         let editor = Editor {
+            manager: false,
             id,
             value: value.into(),
             run,
@@ -1409,7 +1737,7 @@ impl Model {
             let right = l.row_x + l.row_w;
             let copy = self.row_id(clip.id, 6);
             let cluster = if pet.panel.expanded == Some(clip.id) {
-                3.0 * panel::ACT_ZONE
+                pet.panel.row_action_width(clip)
             } else {
                 panel::OVF_ZONE + panel::PIN_ZONE
             };
@@ -1421,6 +1749,17 @@ impl Model {
                 Command::Copy(clip.id),
             );
             if pet.panel.expanded == Some(clip.id) {
+                if let Some(source) = clip.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let enabled = !pet.panel.source_capture_enabled(source);
+                    let id = self.capture_action_id(clip.id, source, enabled);
+                    s.button(
+                        row,
+                        id,
+                        i18n::source_capture_action(lang, enabled),
+                        bounds(right - 4.0 * panel::ACT_ZONE, y, panel::ACT_ZONE, l.row_h),
+                        Command::SetSourceCapture(clip.id, source.to_owned(), enabled),
+                    );
+                }
                 for (slot, offset, label, command) in [
                     (3, 3.0, A::Tags, Command::EditTags(clip.id)),
                     (4, 2.0, A::PasteText, Command::PasteText(clip.id)),
@@ -1501,6 +1840,28 @@ impl Model {
             &i18n::clip_count(lang, pet.clips.len(), pet.clips.pinned_count()),
             bounds(l.row_x, l.footer_y, l.row_w, 15.0),
         );
+        let apps = pet.panel.app_manager_bounds();
+        s.button(
+            ROOT,
+            NodeId(200),
+            i18n::app_manager(lang, M::Title),
+            bounds(apps.x, apps.y, apps.w, apps.h),
+            Command::OpenAppManager,
+        );
+        if pet.app_capture_undo_available() {
+            let undo = pet.panel.capture_undo_bounds();
+            if let Some(id) = self.policy_undo_id(pet) {
+                s.button(
+                    ROOT,
+                    id,
+                    i18n::app_manager(lang, M::Undo),
+                    bounds(undo.x, undo.y, undo.w, undo.h),
+                    Command::AppUndo,
+                );
+            }
+        } else {
+            self.policy_undo = None;
+        }
         s
     }
 }

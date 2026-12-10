@@ -23,6 +23,106 @@ fn pet() -> Pet {
 }
 
 #[test]
+fn app_manager_discovers_only_on_request_and_rejects_closed_or_old_results() {
+    use crate::app_manager::{Action, CaptureApp};
+    let mut p = pet();
+    p.open_app_manager();
+    assert!(
+        p.take_app_catalog_request().is_none(),
+        "opening settings must not enumerate apps"
+    );
+    p.app_manager_action(Action::Add);
+    let first = p.take_app_catalog_request().unwrap();
+    p.app_manager_action(Action::Refresh);
+    let second = p.take_app_catalog_request().unwrap();
+    let app = CaptureApp {
+        source: "editor".into(),
+        name: "Editor".into(),
+    };
+    p.receive_app_catalog(first, Ok(vec![app.clone()]));
+    assert!(p.app_manager.as_ref().unwrap().rows().is_empty());
+    p.receive_app_catalog(second, Ok(vec![app]));
+    p.app_manager_action(Action::Choose("editor".into()));
+    assert!(p.st.excludes("EDITOR"));
+    p.app_manager_action(Action::Close);
+    p.open_app_manager();
+    p.receive_app_catalog(second, Ok(Vec::new()));
+    assert!(p
+        .app_manager
+        .as_ref()
+        .unwrap()
+        .rows()
+        .iter()
+        .any(|r| r.app.source == "editor"));
+}
+
+#[test]
+fn app_manager_restores_geometry_history_and_undo_is_source_local() {
+    use crate::app_manager::Action;
+    let mut p = pet();
+    p.toggle_panel();
+    p.panel.query = "retained".into();
+    let geometry = (p.panel.w, p.panel.h, p.panel.off);
+    p.take_window_shift();
+    p.open_app_manager();
+    assert_eq!(p.panel.query, "retained");
+    p.set_app_capture("Editor", false);
+    p.set_app_capture("Browser", false);
+    p.app_manager_action(Action::Undo);
+    assert!(p.st.excludes("Editor"));
+    assert!(!p.st.excludes("Browser"));
+    p.app_manager_action(Action::Close);
+    assert_eq!((p.panel.w, p.panel.h, p.panel.off), geometry);
+    assert!(p.embedded_panel_open());
+    assert_eq!(p.panel.query, "retained");
+    assert_eq!(p.clips.len(), 0);
+}
+
+#[test]
+fn manager_modal_rejects_history_mutation_and_hidden_companion_clicks() {
+    let mut p = pet();
+    assert!(!p.companion_controls_visible());
+    assert_eq!(p.companion_action_at(30.0, 18.0), None);
+    p.set_companion_keyboard_controls(true);
+    assert!(p.companion_controls_visible());
+    p.open_app_manager();
+    assert!(p.panel_nav(NavKey::Enter).is_none());
+    assert!(p.panel_editor_paste("한글 앱"));
+    assert_eq!(p.app_manager.as_ref().unwrap().query, "한글 앱");
+}
+
+#[test]
+fn app_manager_preserves_opaque_legacy_keys_and_can_enable_maximum_length_key() {
+    let key = format!(" {} ", "x".repeat(1022));
+    assert_eq!(key.len(), 1024);
+    let mut p = pet();
+    p.st.excluded_sources = vec![key.clone()];
+    p.open_app_manager();
+    assert_eq!(p.app_manager.as_ref().unwrap().rows()[0].app.source, key);
+    p.app_manager_action(crate::app_manager::Action::SetCapture {
+        source: key.clone(),
+        enabled: true,
+    });
+    assert!(!p.st.excludes(&key));
+    assert!(p.st.managed_apps.iter().any(|app| app.source == key));
+    assert!(p.undo_app_capture());
+    assert!(p.st.excludes(&key));
+}
+
+#[test]
+fn context_policy_undo_works_without_manager_and_refuses_later_source_change() {
+    let mut p = pet();
+    p.set_app_capture("Editor", false);
+    assert!(p.app_capture_undo_available());
+    assert!(p.undo_app_capture());
+    assert!(!p.st.excludes("editor"));
+    p.set_app_capture("Editor", false);
+    p.st.excluded_sources.clear();
+    assert!(!p.undo_app_capture());
+    assert!(!p.st.excludes("editor"));
+}
+
+#[test]
 fn gallery_reopen_reuses_compact_assets_without_decoding_unchanged_art() {
     let mut p = pet();
     p.open_cat_picker();
@@ -180,7 +280,6 @@ fn image_picks_carry_selected_row_identity_when_deleted_copies_are_restored() {
         Some((selected.id, selected.image_generation)),
         "image bytes cannot identify the selected history row"
     );
-
 }
 
 #[test]
@@ -222,11 +321,15 @@ fn accessibility_clear_requires_confirmation_and_deleted_rows_are_inert() {
 
 #[test]
 fn history_mutations_publish_the_generation_at_the_action_not_the_next_poll() {
-    use std::sync::{atomic::{AtomicIsize, Ordering}, Arc};
+    use std::sync::{
+        atomic::{AtomicIsize, Ordering},
+        Arc,
+    };
     let mut p = pet();
     let sequence = Arc::new(AtomicIsize::new(10));
     let reader = sequence.clone();
-    p.capture_boundary.install(&p.capture_epoch, move || reader.load(Ordering::Acquire));
+    p.capture_boundary
+        .install(&p.capture_epoch, move || reader.load(Ordering::Acquire));
     p.on_copy("A".into(), None, None);
     p.open_panel();
     let id = p.clips.by_index(0).unwrap().id;
@@ -237,9 +340,17 @@ fn history_mutations_publish_the_generation_at_the_action_not_the_next_poll() {
     p.apply_menu_action(MenuAction::ToggleCapture);
     sequence.store(12, Ordering::Release);
     p.apply_menu_action(MenuAction::ToggleCapture);
-    assert_eq!(p.capture_boundary.generation(p.capture_epoch.load(Ordering::Acquire)), Some(12));
+    assert_eq!(
+        p.capture_boundary
+            .generation(p.capture_epoch.load(Ordering::Acquire)),
+        Some(12)
+    );
     p.apply_menu_action(MenuAction::SetRetention(7));
-    assert_eq!(p.capture_boundary.generation(p.capture_epoch.load(Ordering::Acquire)), Some(12));
+    assert_eq!(
+        p.capture_boundary
+            .generation(p.capture_epoch.load(Ordering::Acquire)),
+        Some(12)
+    );
 }
 
 #[test]
@@ -248,14 +359,24 @@ fn illustrated_ragdoll_has_blue_eyes_and_floats_without_the_old_desk() {
     p.st.onboarded = true;
     let mut image = Pixmap::new(240, 256).unwrap();
     p.render(&mut image);
-    let blue_eyes = (80..185).flat_map(|y| (70..185).map(move |x| (x, y)))
+    let blue_eyes = (80..185)
+        .flat_map(|y| (70..185).map(move |x| (x, y)))
         .filter(|&(x, y)| {
             let pixel = image.pixel(x, y).unwrap();
-            pixel.alpha() > 200 && pixel.blue() > pixel.red().saturating_add(45)
+            pixel.alpha() > 200
+                && pixel.blue() > pixel.red().saturating_add(45)
                 && pixel.green() > pixel.red().saturating_add(15)
-        }).count();
-    assert!(blue_eyes >= 40, "the selected ragdoll needs readable blue eyes; got {blue_eyes} pixels");
-    assert_eq!(image.pixel(120, 239).unwrap().alpha(), 0, "pet floats without the old desk");
+        })
+        .count();
+    assert!(
+        blue_eyes >= 40,
+        "the selected ragdoll needs readable blue eyes; got {blue_eyes} pixels"
+    );
+    assert_eq!(
+        image.pixel(120, 239).unwrap().alpha(),
+        0,
+        "pet floats without the old desk"
+    );
 }
 
 #[test]
@@ -293,9 +414,14 @@ fn hunter_burst_collects_every_clip_but_keeps_only_one_pending_reaction() {
     let mut p = pet();
     p.on_copy("first".into(), None, None);
     p.advance();
-    for i in 0..20 { p.on_copy(format!("burst {i}"), None, None); }
+    for i in 0..20 {
+        p.on_copy(format!("burst {i}"), None, None);
+    }
     assert_eq!(p.clips.len(), 21);
-    assert!(p.fish_queue.len() <= 1, "visual work is coalesced independently of captured clips");
+    assert!(
+        p.fish_queue.len() <= 1,
+        "visual work is coalesced independently of captured clips"
+    );
 }
 
 #[test]
@@ -311,16 +437,31 @@ fn every_cat_continuous_copy_burst_keeps_motion_smooth_and_finishes_its_latest_t
         // About 30 accepted clipboard notifications per second for two seconds,
         // crossing animation boundaries rather than enqueueing in a single tick.
         for i in 0..60 {
-            let before = p.fish.as_ref().map(|(badge, progress)| (badge.letter, *progress));
+            let before = p
+                .fish
+                .as_ref()
+                .map(|(badge, progress)| (badge.letter, *progress));
             let source = if i == 59 { "Latest" } else { "Burst" };
             p.on_copy(format!("burst {i}"), Some(source.into()), None);
-            assert_eq!(p.fish.as_ref().map(|(badge, progress)| (badge.letter, *progress)), before,
-                "{kind:?}: another copy must not replace or rewind the running motion");
+            assert_eq!(
+                p.fish
+                    .as_ref()
+                    .map(|(badge, progress)| (badge.letter, *progress)),
+                before,
+                "{kind:?}: another copy must not replace or rewind the running motion"
+            );
             p.last_tick -= std::time::Duration::from_millis(33);
             p.advance();
         }
-        assert_eq!(p.clips.len(), 61, "{kind:?}: decorative coalescing must not discard history");
-        let mut latest_seen = p.fish.as_ref().is_some_and(|(badge, _)| badge.letter == 'L');
+        assert_eq!(
+            p.clips.len(),
+            61,
+            "{kind:?}: decorative coalescing must not discard history"
+        );
+        let mut latest_seen = p
+            .fish
+            .as_ref()
+            .is_some_and(|(badge, _)| badge.letter == 'L');
         let mut tail_starts = 0;
         // All authored cycles are <=1.19s: the current remainder plus one full
         // final reaction must finish within 2.64s, independent of the 60 copies.
@@ -333,9 +474,18 @@ fn every_cat_continuous_copy_burst_keeps_motion_smooth_and_finishes_its_latest_t
                 tail_starts += usize::from(was_idle);
             }
         }
-        assert!(latest_seen, "{kind:?}: the latest pending source must represent the burst");
-        assert!(tail_starts <= 1, "{kind:?}: stopping copies must leave at most one pending reaction");
-        assert!(p.fish.is_none() && p.fish_queue.is_empty(), "{kind:?}: no per-copy replay backlog");
+        assert!(
+            latest_seen,
+            "{kind:?}: the latest pending source must represent the burst"
+        );
+        assert!(
+            tail_starts <= 1,
+            "{kind:?}: stopping copies must leave at most one pending reaction"
+        );
+        assert!(
+            p.fish.is_none() && p.fish_queue.is_empty(),
+            "{kind:?}: no per-copy replay backlog"
+        );
     }
 }
 
@@ -346,15 +496,22 @@ fn every_cat_fish_reaches_its_authored_mouth_and_crunch_location() {
     for kind in crate::cat::CatKind::ALL {
         p.select_cat(kind).unwrap();
         let frame = kind.frame(Some(kind.catch_progress()), 0.0, 0.0, 0.0);
-        let (mx,my) = kind.mouth(frame);
-        let fish = p.fish_view(&badge,1.0);
-        assert!((fish.x-mx).abs()<0.1 && (fish.y-my).abs()<0.1);
-        p.fish=Some((Badge::from_source(None),kind.catch_progress()));
+        let (mx, my) = kind.mouth(frame);
+        let fish = p.fish_view(&badge, 1.0);
+        assert!((fish.x - mx).abs() < 0.1 && (fish.y - my).abs() < 0.1);
+        p.fish = Some((Badge::from_source(None), kind.catch_progress()));
         p.nom();
-        let heart=p.particles.iter().find(|p| matches!(p.kind,ParticleKind::Heart)).unwrap();
-        assert!((heart.x-mx).abs()<0.1 && (heart.y-(my-12.0)).abs()<0.1);
-        for progress in [0.0,0.25,0.5,0.75,1.0] {
-            assert!(p.fish_view(&badge,progress).y >= my.min(kind.fish_start().1), "fish stays below the mouth");
+        let heart = p
+            .particles
+            .iter()
+            .find(|p| matches!(p.kind, ParticleKind::Heart))
+            .unwrap();
+        assert!((heart.x - mx).abs() < 0.1 && (heart.y - (my - 12.0)).abs() < 0.1);
+        for progress in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert!(
+                p.fish_view(&badge, progress).y >= my.min(kind.fish_start().1),
+                "fish stays below the mouth"
+            );
         }
     }
 }
@@ -391,20 +548,26 @@ fn hunter_deep_sleep_has_no_continuous_particles_or_repaints() {
 
 #[test]
 fn every_cat_finishes_its_authored_copy_cycle_with_bounded_visual_work() {
-    let mut p=pet();
-    p.st.onboarded=true;
-    for (i,kind) in crate::cat::CatKind::ALL.into_iter().enumerate() {
+    let mut p = pet();
+    p.st.onboarded = true;
+    for (i, kind) in crate::cat::CatKind::ALL.into_iter().enumerate() {
         p.select_cat(kind).unwrap();
-        p.on_copy(format!("synthetic cycle {i}"),None,None);
-        let mut visited=std::collections::BTreeSet::new();
-        for _ in 0..((kind.copy_duration()/0.033).ceil() as usize+3) {
-            p.last_tick-=std::time::Duration::from_millis(33);
+        p.on_copy(format!("synthetic cycle {i}"), None, None);
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..((kind.copy_duration() / 0.033).ceil() as usize + 3) {
+            p.last_tick -= std::time::Duration::from_millis(33);
             p.advance();
             visited.insert(p.hunter_frame(p.now_t()));
         }
-        assert!((1..12).all(|frame| visited.contains(&frame)), "{kind:?} complete notice/action/recovery: {visited:?}");
+        assert!(
+            (1..12).all(|frame| visited.contains(&frame)),
+            "{kind:?} complete notice/action/recovery: {visited:?}"
+        );
         assert!(p.fish.is_none());
-        assert_eq!(p.hunter_frame(p.now_t()),kind.frame(None,p.happy,p.sleep,p.blink(p.now_t())));
+        assert_eq!(
+            p.hunter_frame(p.now_t()),
+            kind.frame(None, p.happy, p.sleep, p.blink(p.now_t()))
+        );
     }
 }
 
@@ -459,10 +622,17 @@ fn find(entries: &[MenuEntry], action: MenuAction) -> Option<&MenuItem> {
 fn menu_radio_checks_follow_state() {
     let mut p = pet();
     let cur = p.st.scale_idx;
-    assert!(find(&p.build_menu("HK", false), MenuAction::SetSize(cur)).unwrap().checked);
+    assert!(
+        find(&p.build_menu("HK", false), MenuAction::SetSize(cur))
+            .unwrap()
+            .checked
+    );
 
     let other = (cur + 1) % 3;
-    assert_eq!(p.apply_menu_action(MenuAction::SetSize(other)), MenuOutcome::Handled);
+    assert_eq!(
+        p.apply_menu_action(MenuAction::SetSize(other)),
+        MenuOutcome::Handled
+    );
     assert_eq!(p.st.scale_idx, other);
     let m = p.build_menu("HK", false);
     assert!(find(&m, MenuAction::SetSize(other)).unwrap().checked);
@@ -475,10 +645,15 @@ fn menu_capture_toggle_marks_paused_and_toasts() {
     let on = p.st.clip_capture;
     // the item is checked when capture is *paused*
     assert_eq!(
-        find(&p.build_menu("HK", false), MenuAction::ToggleCapture).unwrap().checked,
+        find(&p.build_menu("HK", false), MenuAction::ToggleCapture)
+            .unwrap()
+            .checked,
         !on
     );
-    assert_eq!(p.apply_menu_action(MenuAction::ToggleCapture), MenuOutcome::Handled);
+    assert_eq!(
+        p.apply_menu_action(MenuAction::ToggleCapture),
+        MenuOutcome::Handled
+    );
     assert_eq!(p.st.clip_capture, !on);
     assert!(p.toast.is_some(), "capture toggle shows a toast");
 }
@@ -501,9 +676,15 @@ fn menu_cycle_hotkey_reregisters_with_new_spec() {
     // the menu carries a CycleHotkey leaf labelled with the live chord
     let menu = p.build_menu("HK", false);
     let item = find(&menu, MenuAction::CycleHotkey).unwrap();
-    assert!(item.label.contains("HK"), "backend live registration label is authoritative");
+    assert!(
+        item.label.contains("HK"),
+        "backend live registration label is authoritative"
+    );
     let unavailable = p.build_menu("", false);
-    assert!(!find(&unavailable, MenuAction::CycleHotkey).unwrap().label.contains(&crate::hotkey::Hotkey::from_spec(&p.st.hotkey).display()));
+    assert!(!find(&unavailable, MenuAction::CycleHotkey)
+        .unwrap()
+        .label
+        .contains(&crate::hotkey::Hotkey::from_spec(&p.st.hotkey).display()));
     // applying it advances the spec and hands the backend the new one to register
     match p.apply_menu_action(MenuAction::CycleHotkey) {
         MenuOutcome::ReregisterHotkey(spec) => assert_eq!(spec, p.st.hotkey),
@@ -542,19 +723,29 @@ fn flyout_pick_always_pastes_for_win_v_parity() {
     // opened at a focused field, so a pick there still pastes.
     assert!(!p.paste_on_select());
     let pick = p.run_action(PanelAction::Copy(id)).expect("a pick");
-    assert!(pick.paste, "flyout pick pastes even with paste_on_select off");
+    assert!(
+        pick.paste,
+        "flyout pick pastes even with paste_on_select off"
+    );
 
     // turning the setting on must not regress the flyout either
     p.toggle_paste_on_select();
     let pick = p.run_action(PanelAction::Copy(id)).expect("a pick");
-    assert!(pick.paste, "flyout pick still pastes with paste_on_select on");
+    assert!(
+        pick.paste,
+        "flyout pick still pastes with paste_on_select on"
+    );
 }
 
 #[test]
 fn menu_toggle_paste_on_select() {
     let mut p = pet();
     let menu = p.build_menu("HK", false);
-    assert!(!find(&menu, MenuAction::TogglePasteOnSelect).unwrap().checked);
+    assert!(
+        !find(&menu, MenuAction::TogglePasteOnSelect)
+            .unwrap()
+            .checked
+    );
     assert_eq!(
         p.apply_menu_action(MenuAction::TogglePasteOnSelect),
         MenuOutcome::Handled
@@ -562,18 +753,33 @@ fn menu_toggle_paste_on_select() {
     assert!(p.paste_on_select());
     assert!(p.toast.is_some(), "the toggle is confirmed via toast");
     let menu = p.build_menu("HK", false);
-    assert!(find(&menu, MenuAction::TogglePasteOnSelect).unwrap().checked);
+    assert!(
+        find(&menu, MenuAction::TogglePasteOnSelect)
+            .unwrap()
+            .checked
+    );
 }
 
 #[cfg(not(feature = "store"))]
 #[test]
 fn menu_autostart_check_reflects_param() {
     let p = pet();
-    assert!(find(&p.build_menu("HK", true), MenuAction::ToggleAutostart).unwrap().checked);
-    assert!(!find(&p.build_menu("HK", false), MenuAction::ToggleAutostart).unwrap().checked);
+    assert!(
+        find(&p.build_menu("HK", true), MenuAction::ToggleAutostart)
+            .unwrap()
+            .checked
+    );
+    assert!(
+        !find(&p.build_menu("HK", false), MenuAction::ToggleAutostart)
+            .unwrap()
+            .checked
+    );
     // the toggle is a backend concern (write the LaunchAgent), so it defers
     let mut p = p;
-    assert_eq!(p.apply_menu_action(MenuAction::ToggleAutostart), MenuOutcome::ToggleAutostart);
+    assert_eq!(
+        p.apply_menu_action(MenuAction::ToggleAutostart),
+        MenuOutcome::ToggleAutostart
+    );
 }
 
 #[test]
@@ -596,13 +802,19 @@ fn menu_update_item_appears_only_when_available() {
     assert!(find(&p.build_menu("HK", false), MenuAction::InstallUpdate).is_none());
     p.notify_update("9.9.9");
     assert!(find(&p.build_menu("HK", false), MenuAction::InstallUpdate).is_some());
-    assert_eq!(p.apply_menu_action(MenuAction::InstallUpdate), MenuOutcome::InstallUpdate);
+    assert_eq!(
+        p.apply_menu_action(MenuAction::InstallUpdate),
+        MenuOutcome::InstallUpdate
+    );
 }
 
 #[test]
 fn menu_backend_outcomes_do_not_mutate() {
     let mut p = pet();
-    assert_eq!(p.apply_menu_action(MenuAction::About), MenuOutcome::ShowAbout);
+    assert_eq!(
+        p.apply_menu_action(MenuAction::About),
+        MenuOutcome::ShowAbout
+    );
     assert_eq!(p.apply_menu_action(MenuAction::Quit), MenuOutcome::Quit);
 }
 
@@ -620,14 +832,21 @@ fn menu_has_a_github_link_under_about() {
         "GitHub should be the item right below About"
     );
     // opening it is OS work handed back to the backend
-    assert_eq!(p.apply_menu_action(MenuAction::OpenGithub), MenuOutcome::OpenGithub);
+    assert_eq!(
+        p.apply_menu_action(MenuAction::OpenGithub),
+        MenuOutcome::OpenGithub
+    );
 }
 
 #[test]
 fn window_level_menu_sets_state_and_restores_on_show() {
     let mut p = pet();
     // default is always-on-top (0): that radio item is checked
-    assert!(find(&p.build_menu("HK", false), MenuAction::SetWindowLevel(0)).unwrap().checked);
+    assert!(
+        find(&p.build_menu("HK", false), MenuAction::SetWindowLevel(0))
+            .unwrap()
+            .checked
+    );
     // choosing Hide stores the level and asks the backend to apply it
     assert_eq!(
         p.apply_menu_action(MenuAction::SetWindowLevel(2)),
@@ -665,7 +884,10 @@ fn fish_flies_and_gets_eaten() {
     }
     assert!(p.fish.is_none());
     assert!(p.fish_queue.is_empty());
-    assert!(enjoyed, "nom should make the cat happy during the short reaction");
+    assert!(
+        enjoyed,
+        "nom should make the cat happy during the short reaction"
+    );
 }
 
 #[test]
@@ -676,7 +898,10 @@ fn panel_copy_returns_text_and_closes_panel() {
     assert!(p.panel_open());
     let got = p.panel_nav(NavKey::Enter);
     assert_eq!(got.map(|c| c.text).as_deref(), Some("copy me back"));
-    assert!(!p.panel_open(), "picking a clip closes the panel for pasting");
+    assert!(
+        !p.panel_open(),
+        "picking a clip closes the panel for pasting"
+    );
 }
 
 #[test]
@@ -703,7 +928,10 @@ fn panel_pin_key_keeps_selection_on_the_clip() {
     assert_eq!(p.panel_nav(NavKey::Pin), None);
     let visible = p.panel.visible(&p.clips);
     assert!(visible[p.panel.sel].pinned);
-    assert_eq!(visible[p.panel.sel].text, "old", "selection follows the pin");
+    assert_eq!(
+        visible[p.panel.sel].text, "old",
+        "selection follows the pin"
+    );
 }
 
 #[test]
@@ -727,7 +955,10 @@ fn opening_the_panel_requests_a_fit_once() {
     let mut p = pet();
     assert!(!p.take_fit_panel(), "closed panel: nothing to fit");
     p.toggle_panel(); // open
-    assert!(p.take_fit_panel(), "opening asks the backend to fit on screen");
+    assert!(
+        p.take_fit_panel(),
+        "opening asks the backend to fit on screen"
+    );
     assert!(!p.take_fit_panel(), "drained: only fired once");
     p.toggle_panel(); // close
     assert!(!p.take_fit_panel(), "closing never requests a fit");
@@ -760,9 +991,20 @@ fn shift_panel_moves_the_card_without_moving_the_cat() {
     let anchor0 = p.cat_anchor();
 
     p.shift_panel(40.0, -30.0);
-    assert_eq!(p.panel.off, (off0.0 + 40.0, off0.1 - 30.0), "card slides by the delta");
-    assert_eq!((p.st.panel_off_x, p.st.panel_off_y), p.panel.off, "offset is persisted");
-    assert!(p.take_size_changed(), "the canvas re-origins around the cat");
+    assert_eq!(
+        p.panel.off,
+        (off0.0 + 40.0, off0.1 - 30.0),
+        "card slides by the delta"
+    );
+    assert_eq!(
+        (p.st.panel_off_x, p.st.panel_off_y),
+        p.panel.off,
+        "offset is persisted"
+    );
+    assert!(
+        p.take_size_changed(),
+        "the canvas re-origins around the cat"
+    );
 
     // the window shift exactly cancels the cat's canvas move, so the cat
     // stays put on screen (anchor + shift is invariant)
@@ -789,8 +1031,22 @@ fn panel_keeps_its_size_when_the_cat_scales() {
     let large = p.panel.layout();
     // the card itself is byte-identical — the panel never scales
     assert_eq!(
-        (large.card_x, large.card_y, large.card_w, large.card_h, large.row_w, large.rows),
-        (normal.card_x, normal.card_y, normal.card_w, normal.card_h, normal.row_w, normal.rows),
+        (
+            large.card_x,
+            large.card_y,
+            large.card_w,
+            large.card_h,
+            large.row_w,
+            large.rows
+        ),
+        (
+            normal.card_x,
+            normal.card_y,
+            normal.card_w,
+            normal.card_h,
+            normal.row_w,
+            normal.rows
+        ),
     );
     // ...but the window canvas grows on the cat's side
     assert!(large.canvas_w >= normal.canvas_w && large.canvas_h >= normal.canvas_h);
@@ -810,7 +1066,11 @@ fn drag_pet_moves_the_cat_keeping_the_panel_fixed() {
     // dragging the cat shifts the card offset the opposite way
     assert!(p.drag_pet(-100.0, -320.0));
     assert_eq!(p.panel.off, (off0.0 + 100.0, off0.1 + 320.0));
-    assert_eq!((p.st.panel_off_x, p.st.panel_off_y), p.panel.off, "offset persisted");
+    assert_eq!(
+        (p.st.panel_off_x, p.st.panel_off_y),
+        p.panel.off,
+        "offset persisted"
+    );
     assert!(p.take_size_changed());
 
     // the window shift exactly cancels the card's canvas move, so the card
@@ -836,10 +1096,24 @@ fn drag_pet_is_a_noop_in_flyout_mode() {
     let _ = p.take_window_shift();
 
     assert!(!p.drag_pet(-100.0, -320.0), "flyout: drag_pet is a no-op");
-    assert_eq!(p.panel.off, off0, "flyout drag must not move the card offset");
-    assert_eq!((p.st.panel_off_x, p.st.panel_off_y), saved0, "offset not rewritten");
-    assert!(!p.take_size_changed(), "flyout drag must not resize the cat window");
-    assert_eq!(p.take_window_shift(), (0, 0), "flyout drag must not shift the window");
+    assert_eq!(
+        p.panel.off, off0,
+        "flyout drag must not move the card offset"
+    );
+    assert_eq!(
+        (p.st.panel_off_x, p.st.panel_off_y),
+        saved0,
+        "offset not rewritten"
+    );
+    assert!(
+        !p.take_size_changed(),
+        "flyout drag must not resize the cat window"
+    );
+    assert_eq!(
+        p.take_window_shift(),
+        (0, 0),
+        "flyout drag must not shift the window"
+    );
 }
 
 #[test]
@@ -869,7 +1143,10 @@ fn update_notification_toasts_once_per_version() {
 #[test]
 fn first_panel_open_marks_onboarded() {
     let mut p = pet();
-    assert!(!p.st.onboarded, "starts un-onboarded (first-run hint shown)");
+    assert!(
+        !p.st.onboarded,
+        "starts un-onboarded (first-run hint shown)"
+    );
     assert!(p.show_hint());
     p.toggle_panel(); // first open
     assert!(p.st.onboarded, "opening the panel once retires the hint");
@@ -938,7 +1215,10 @@ fn gallery_navigation_preview_apply_and_history_hotkey_are_explicit() {
     p.open_cat_picker();
     let original = p.cat_kind();
     p.panel_nav(NavKey::Right);
-    assert_eq!(p.cat_picker.as_ref().unwrap().selected, crate::cat::CatKind::ALL[1]);
+    assert_eq!(
+        p.cat_picker.as_ref().unwrap().selected,
+        crate::cat::CatKind::ALL[1]
+    );
     assert_eq!(p.cat_kind(), original, "browsing does not apply");
     p.panel_char('3');
     assert_eq!(p.cat_picker.as_ref().unwrap().frame(), 15);
@@ -948,7 +1228,10 @@ fn gallery_navigation_preview_apply_and_history_hotkey_are_explicit() {
     assert_eq!((p.panel.w, p.panel.h), size);
     p.open_cat_picker();
     p.open_panel();
-    assert!(p.cat_picker.is_none(), "history shortcut reaches history from gallery");
+    assert!(
+        p.cat_picker.is_none(),
+        "history shortcut reaches history from gallery"
+    );
     assert!(p.panel_open());
 }
 
@@ -958,10 +1241,10 @@ fn copy_wakes_a_sleeping_cat_immediately_but_input_is_quiet() {
     p.sleep = 1.0;
     p.last_event -= std::time::Duration::from_secs(90);
     p.advance();
-    assert_eq!(p.sleep,1.0);
+    assert_eq!(p.sleep, 1.0);
     assert!(p.particles.is_empty() && p.toast.is_none());
-    p.on_copy("wake synthetic".into(),None,None);
-    assert_eq!(p.sleep,0.0);
+    p.on_copy("wake synthetic".into(), None, None);
+    assert_eq!(p.sleep, 0.0);
 }
 
 #[test]
@@ -972,12 +1255,20 @@ fn pause_after_catch_cancels_particles_and_compression_without_replay() {
     for _ in 0..40 {
         p.last_tick -= std::time::Duration::from_millis(33);
         p.advance();
-        if !p.particles.is_empty() { break; }
+        if !p.particles.is_empty() {
+            break;
+        }
     }
-    assert!(!p.particles.is_empty() && p.squash > 0.0, "reach the actual catch effects first");
+    assert!(
+        !p.particles.is_empty() && p.squash > 0.0,
+        "reach the actual catch effects first"
+    );
     p.run_action(PanelAction::ToggleCapture);
     assert!(p.fish.is_none() && p.fish_queue.is_empty());
-    assert!(p.particles.is_empty(), "pause cancels already-spawned copy particles");
+    assert!(
+        p.particles.is_empty(),
+        "pause cancels already-spawned copy particles"
+    );
     assert_eq!((p.squash, p.happy), (0.0, 0.0));
     p.run_action(PanelAction::ToggleCapture);
     p.advance();
@@ -994,12 +1285,20 @@ fn hide_after_catch_cancels_particles_and_compression_before_quick_show() {
     for _ in 0..40 {
         p.last_tick -= std::time::Duration::from_millis(33);
         p.advance();
-        if !p.particles.is_empty() { break; }
+        if !p.particles.is_empty() {
+            break;
+        }
     }
-    assert!(!p.particles.is_empty() && p.squash > 0.0, "reach the actual catch effects first");
+    assert!(
+        !p.particles.is_empty() && p.squash > 0.0,
+        "reach the actual catch effects first"
+    );
     p.set_window_level(2);
     assert!(p.fish.is_none() && p.fish_queue.is_empty());
-    assert!(p.particles.is_empty(), "hide cancels already-spawned copy particles");
+    assert!(
+        p.particles.is_empty(),
+        "hide cancels already-spawned copy particles"
+    );
     assert_eq!((p.squash, p.happy), (0.0, 0.0));
     assert!(p.show_window());
     p.advance();
@@ -1026,8 +1325,10 @@ fn fish_approach_stays_below_each_current_pose_mouth_for_every_cat() {
         let catch_frame = kind.frame(Some(kind.catch_progress()), 0.0, 0.0, 0.0);
         let endpoint = kind.mouth(catch_frame);
         let fish = p.fish_view(&badge, 1.0);
-        assert!((fish.x - endpoint.0).abs() < 0.01 && (fish.y - endpoint.1).abs() < 0.01,
-            "the approach still finishes exactly at the authored capture mouth");
+        assert!(
+            (fish.x - endpoint.0).abs() < 0.01 && (fish.y - endpoint.1).abs() < 0.01,
+            "the approach still finishes exactly at the authored capture mouth"
+        );
     }
 }
 
@@ -1041,7 +1342,10 @@ fn retina_flyout_renders_the_whole_logical_card_at_native_density() {
     let l = p.panel.layout_standalone();
     let x = ((l.card_x + l.card_w - 12.0) * 2.0) as u32;
     let y = ((l.card_y + 60.0) * 2.0) as u32;
-    assert!(pm.pixel(x, y).unwrap().alpha() > 200, "2x panel must cover its physical right edge");
+    assert!(
+        pm.pixel(x, y).unwrap().alpha() > 200,
+        "2x panel must cover its physical right edge"
+    );
 }
 
 #[test]
@@ -1058,11 +1362,22 @@ fn retina_panel_text_is_rasterized_in_device_pixels() {
     for y in (26..56).step_by(2) {
         for x in (72..280).step_by(2) {
             let a = pm.pixel(x, y).unwrap();
-            if [pm.pixel(x + 1, y), pm.pixel(x, y + 1), pm.pixel(x + 1, y + 1)]
-                .into_iter().any(|b| b.unwrap() != a) { detailed += 1; }
+            if [
+                pm.pixel(x + 1, y),
+                pm.pixel(x, y + 1),
+                pm.pixel(x + 1, y + 1),
+            ]
+            .into_iter()
+            .any(|b| b.unwrap() != a)
+            {
+                detailed += 1;
+            }
         }
     }
-    assert!(detailed > 40, "glyph edges need native 2x detail: {detailed}");
+    assert!(
+        detailed > 40,
+        "glyph edges need native 2x detail: {detailed}"
+    );
 }
 
 #[test]
@@ -1071,10 +1386,15 @@ fn retina_pointer_hits_and_resize_preserve_logical_panel_geometry() {
     p.open_flyout();
     let d = crate::viewport::Density::new(2.0);
     let l = p.panel.layout_standalone();
-    let (x, y) = d.logical(((l.card_x + 100.0) as f64 * 2.0, (l.card_y + 100.0) as f64 * 2.0));
+    let (x, y) = d.logical((
+        (l.card_x + 100.0) as f64 * 2.0,
+        (l.card_y + 100.0) as f64 * 2.0,
+    ));
     assert!(p.panel_hit(x, y));
-    let (gx, gy) = d.logical((((l.card_x + l.card_w - 4.0) * 2.0) as f64,
-        ((l.card_y + l.card_h - 4.0) * 2.0) as f64));
+    let (gx, gy) = d.logical((
+        ((l.card_x + l.card_w - 4.0) * 2.0) as f64,
+        ((l.card_y + l.card_h - 4.0) * 2.0) as f64,
+    ));
     assert!(p.panel_drag_start(gx, gy));
     let (dx, dy) = d.logical((80.0, 48.0));
     p.panel_drag_update(dx, dy);
@@ -1087,27 +1407,50 @@ fn retina_pointer_hits_and_resize_preserve_logical_panel_geometry() {
     let mut explicit = normal.clone();
     p.render_flyout(&mut normal);
     p.render_flyout_at_density(&mut explicit, 1.0);
-    assert_eq!(normal.data(), explicit.data(), "1x backend pixels stay identical");
+    assert_eq!(
+        normal.data(),
+        explicit.data(),
+        "1x backend pixels stay identical"
+    );
 }
 
 #[test]
 fn legacy_input_and_copy_preserve_settings_without_growth_effects() {
-    let state: Persist = serde_json::from_str(r#"{"total_xp":279,"cat_kind":"british-shorthair","sound_mode":0,"onboarded":true}"#).unwrap();
+    let state: Persist = serde_json::from_str(
+        r#"{"total_xp":279,"cat_kind":"british-shorthair","sound_mode":0,"onboarded":true}"#,
+    )
+    .unwrap();
     let mut p = Pet::new(state);
     p.clips = ClipStore::default();
     let before = serde_json::to_value(&p.st).unwrap();
     p.advance();
-    assert_eq!(serde_json::to_value(&p.st).unwrap(), before, "global activity cannot change persisted state");
+    assert_eq!(
+        serde_json::to_value(&p.st).unwrap(),
+        before,
+        "global activity cannot change persisted state"
+    );
     p.on_copy("synthetic private companion".into(), None, None);
-    assert_eq!(p.clips.by_index(0).unwrap().text, "synthetic private companion");
-    assert_eq!(serde_json::to_value(&p.st).unwrap(), before, "copy history has no growth state");
-    assert!(p.toast.is_none() && p.particles.is_empty(), "no level-up effects on copy");
+    assert_eq!(
+        p.clips.by_index(0).unwrap().text,
+        "synthetic private companion"
+    );
+    assert_eq!(
+        serde_json::to_value(&p.st).unwrap(),
+        before,
+        "copy history has no growth state"
+    );
+    assert!(
+        p.toast.is_none() && p.particles.is_empty(),
+        "no level-up effects on copy"
+    );
     assert_eq!(p.st.cat_kind, "british-shorthair");
 }
 
 fn body_point(p: &Pet) -> (f32, f32) {
-    (0..256).flat_map(|y| (0..240).map(move |x| (x as f32, y as f32)))
-        .find(|&(x,y)| p.cat_hit(x,y)).unwrap()
+    (0..256)
+        .flat_map(|y| (0..240).map(move |x| (x as f32, y as f32)))
+        .find(|&(x, y)| p.cat_hit(x, y))
+        .unwrap()
 }
 
 #[test]
@@ -1118,17 +1461,27 @@ fn companion_controls_are_discoverable_without_affection_or_data_changes() {
         p.take_window_shift();
         let s = p.scale();
         let original = p.cat_kind();
-        let choose = p.companion_action_at(50.0*s, 20.0*s).expect("visible cat button");
+        let buttons = render::COMPANION_BUTTONS;
+        let choose_x = (buttons[0].0 + buttons[0].1 / 2.0) * s;
+        let clipboard_x = (buttons[1].0 + buttons[1].1 / 2.0) * s;
+        assert!(p.companion_action_at(choose_x, 20.0 * s).is_none());
+        p.set_cursor(choose_x, 20.0 * s);
+        let choose = p
+            .companion_action_at(choose_x, 20.0 * s)
+            .expect("visible cat button");
         assert_eq!(choose, MenuAction::OpenCatPicker);
-        assert!(!p.cat_press(50.0*s, 20.0*s));
+        assert!(!p.cat_press(choose_x, 20.0 * s));
         p.apply_menu_action(choose);
         assert!(p.cat_picker.is_some());
         assert!(p.affection.is_none() && p.clips.is_empty());
-        assert!(p.companion_action_at(50.0*s, 20.0*s).is_none());
+        assert!(p.companion_action_at(choose_x, 20.0 * s).is_none());
         p.panel_nav(NavKey::Right);
         p.panel_nav(NavKey::Esc);
         assert_eq!(p.cat_kind(), original, "browsing is not applying");
-        let action = p.companion_action_at(170.0*s, 20.0*s).unwrap();
+        p.clear_cursor();
+        assert!(p.companion_action_at(clipboard_x, 20.0 * s).is_none());
+        p.set_cursor(clipboard_x, 20.0 * s);
+        let action = p.companion_action_at(clipboard_x, 20.0 * s).unwrap();
         assert_eq!(action, MenuAction::TogglePanel);
         p.apply_menu_action(action);
         assert!(p.embedded_panel_open());
@@ -1139,17 +1492,20 @@ fn companion_controls_are_discoverable_without_affection_or_data_changes() {
 #[test]
 fn local_affection_requires_silhouette_press_release_and_no_logical_drag() {
     let mut p = pet();
-    let (x,y) = body_point(&p);
+    let (x, y) = body_point(&p);
     assert!(!p.cat_press(0., 0.));
-    assert!(!p.cat_release(x,y));
-    assert!(p.cat_press(x,y));
-    assert!(!p.cat_release(0.,0.));
+    assert!(!p.cat_release(x, y));
+    assert!(p.cat_press(x, y));
+    assert!(!p.cat_release(0., 0.));
     p.st.locked = true;
-    assert!(p.cat_press(x,y));
-    p.cat_motion(x+4., y);
-    assert!(!p.cat_release(x,y), "returning after a drag is not a click, even locked");
-    assert!(p.cat_press(x,y));
-    assert!(p.cat_release(x,y));
+    assert!(p.cat_press(x, y));
+    p.cat_motion(x + 4., y);
+    assert!(
+        !p.cat_release(x, y),
+        "returning after a drag is not a click, even locked"
+    );
+    assert!(p.cat_press(x, y));
+    assert!(p.cat_release(x, y));
     assert!(p.affection.is_some());
     p.open_panel();
     let layout = p.panel.layout();
@@ -1158,71 +1514,85 @@ fn local_affection_requires_silhouette_press_release_and_no_logical_drag() {
 
 #[test]
 fn companion_hover_only_repaints_entry_changes_and_does_not_wake_the_cat() {
-    let mut p=pet();
-    p.st.onboarded=true;
-    p.sleep=1.0;
-    p.last_event=Instant::now()-std::time::Duration::from_secs(100);
-    p.blink_next=p.now_t()+60.0;
+    let mut p = pet();
+    p.st.onboarded = true;
+    p.sleep = 1.0;
+    p.last_event = Instant::now() - std::time::Duration::from_secs(100);
+    p.blink_next = p.now_t() + 60.0;
     p.advance();
-    p.set_cursor(20.0,20.0);
+    p.set_cursor(20.0, 20.0);
     assert!(p.advance(), "entering a button paints its hover once");
-    p.set_cursor(22.0,22.0);
-    assert!(!p.advance(), "moving within one button must not repaint continuously");
+    p.set_cursor(22.0, 22.0);
+    assert!(
+        !p.advance(),
+        "moving within one button must not repaint continuously"
+    );
     p.clear_cursor();
     assert!(p.advance(), "leaving removes the highlight");
-    assert_eq!(p.sleep,1.0);
+    assert_eq!(p.sleep, 1.0);
     assert!(p.affection.is_none() && p.clips.is_empty());
 }
 
 #[test]
 fn gallery_preview_keys_leave_history_unchanged() {
-    let mut p=pet();
+    let mut p = pet();
     p.open_panel();
-    p.on_copy("retained synthetic history".into(),None,None);
+    p.on_copy("retained synthetic history".into(), None, None);
     p.open_cat_picker();
     p.panel_char('4');
-    assert!((16..=19).contains(&p.cat_picker.as_ref().unwrap().frame()),
-        "gallery preview commands take precedence over history search");
+    assert!(
+        (16..=19).contains(&p.cat_picker.as_ref().unwrap().frame()),
+        "gallery preview commands take precedence over history search"
+    );
     p.panel_nav(NavKey::Esc);
-    assert_eq!(p.clips.len(),1,"preview/cancel preserves history");
+    assert_eq!(p.clips.len(), 1, "preview/cancel preserves history");
 }
 
 #[test]
 fn editor_paste_updates_search_without_copying_or_submitting() {
-    let mut p=pet(); p.open_panel();
-    p.clips.add_copy("Receipt 123".into(),None);
+    let mut p = pet();
+    p.open_panel();
+    p.clips.add_copy("Receipt 123".into(), None);
     assert!(p.panel_editor_paste("Rece\nipt"));
-    assert_eq!(p.panel.query,"Receipt");
+    assert_eq!(p.panel.query, "Receipt");
     assert!(p.panel.open && p.toast.is_none());
-    assert_eq!(p.clips.len(),1);
+    assert_eq!(p.clips.len(), 1);
     p.panel.query.clear();
     p.panel_editor_paste(&"猫".repeat(300));
-    assert_eq!(p.panel.query.chars().count(),60,"keep the existing Unicode query limit");
+    assert_eq!(
+        p.panel.query.chars().count(),
+        60,
+        "keep the existing Unicode query limit"
+    );
 }
 
 #[test]
 fn editor_paste_rejects_closed_and_gallery_surfaces() {
-    let mut p=pet();
+    let mut p = pet();
     assert!(!p.panel_editor_paste("ignored"));
-    p.open_panel(); p.clips.add_copy("retained".into(),None);
+    p.open_panel();
+    p.clips.add_copy("retained".into(), None);
     p.open_cat_picker();
     assert!(!p.panel_editor_paste("ignored"));
     p.panel_nav(NavKey::Esc);
     assert!(p.panel.query.is_empty());
-    assert_eq!(p.clips.len(),1);
+    assert_eq!(p.clips.len(), 1);
 }
 
 #[test]
 fn editor_paste_replaces_selected_tag_draft_without_creating_a_clip() {
-    let mut p=pet(); p.open_panel();
-    p.clips.add_copy("tagged memory".into(),None);
-    p.panel_nav(NavKey::Tags); p.panel_char('x'); p.panel_nav(NavKey::SelectAll);
+    let mut p = pet();
+    p.open_panel();
+    p.clips.add_copy("tagged memory".into(), None);
+    p.panel_nav(NavKey::Tags);
+    p.panel_char('x');
+    p.panel_nav(NavKey::SelectAll);
     assert!(p.panel_editor_paste("work, 참고"));
     p.panel_nav(NavKey::Enter);
-    let tags=&p.clips.by_index(0).unwrap().tags;
-    assert_eq!(tags.len(),2);
+    let tags = &p.clips.by_index(0).unwrap().tags;
+    assert_eq!(tags.len(), 2);
     assert!(tags.contains(&"work".to_owned()) && tags.contains(&"참고".to_owned()));
-    assert_eq!(p.clips.len(),1);
+    assert_eq!(p.clips.len(), 1);
 }
 
 #[test]
@@ -1236,19 +1606,33 @@ fn separate_flyout_keeps_cat_affection_and_search_independent() {
     assert!(p.cat_hit(x, y));
     let canvas = p.canvas_size();
     p.open_flyout();
-    for c in "synthetic".chars() { p.panel_char(c); }
+    for c in "synthetic".chars() {
+        p.panel_char(c);
+    }
     p.panel_nav(NavKey::Down);
     assert_eq!(p.panel.sel, 1);
-    assert!(p.panel_hit(x, y), "the other window still owns its panel hit area");
-    assert!(p.cat_press(x, y), "standalone panel coordinates must not consume the cat");
+    assert!(
+        p.panel_hit(x, y),
+        "the other window still owns its panel hit area"
+    );
+    assert!(
+        p.cat_press(x, y),
+        "standalone panel coordinates must not consume the cat"
+    );
     assert!(p.cat_release(x, y));
-    assert!(p.affection.is_some(), "the deliberate cat click starts affection");
+    assert!(
+        p.affection.is_some(),
+        "the deliberate cat click starts affection"
+    );
     assert!(p.flyout_open());
     assert!(!p.embedded_panel_open());
     assert_eq!(p.panel.query, "synthetic");
     assert_eq!(p.panel.sel, 1);
     assert_eq!(p.canvas_size(), canvas);
-    assert!(p.toast.is_none(), "cat interaction did not perform a clipboard pick");
+    assert!(
+        p.toast.is_none(),
+        "cat interaction did not perform a clipboard pick"
+    );
     assert_eq!(p.clips.visible("").len(), 2);
 
     // Dragging the cat is independent of flyout geometry and is never affection.
@@ -1256,7 +1640,10 @@ fn separate_flyout_keeps_cat_affection_and_search_independent() {
     assert!(p.cat_press(drag_x, drag_y));
     p.cat_motion(drag_x + 10., drag_y);
     assert!(!p.cat_release(drag_x, drag_y));
-    assert!(!p.drag_pet(10., 0.), "cat-window backend must move its own window");
+    assert!(
+        !p.drag_pet(10., 0.),
+        "cat-window backend must move its own window"
+    );
     assert_eq!(p.panel.query, "synthetic");
     assert_eq!(p.panel.sel, 1);
 
@@ -1266,7 +1653,9 @@ fn separate_flyout_keeps_cat_affection_and_search_independent() {
     p.panel_drag_update(20., 10.);
     p.panel_drag_end();
     assert!(p.take_flyout_resized());
-    let pick = p.panel_click(x, y).expect("own-window clipboard row still works");
+    let pick = p
+        .panel_click(x, y)
+        .expect("own-window clipboard row still works");
     assert!(pick.text.starts_with("synthetic flyout"));
     assert!(pick.paste, "flyout pick retains paste intent");
 }
@@ -1276,7 +1665,10 @@ fn embedded_panel_toggle_replaces_separate_flyout() {
     let mut p = pet();
     p.open_flyout();
     p.toggle_panel(); // middle-click / local panel toggle
-    assert!(p.embedded_panel_open(), "middle-click opens a cat-window panel");
+    assert!(
+        p.embedded_panel_open(),
+        "middle-click opens a cat-window panel"
+    );
     assert!(!p.flyout_open());
     let l = p.panel.layout();
     assert!(p.panel_hit(l.card_x + 20., l.card_y + 20.));
@@ -1289,20 +1681,31 @@ fn embedded_panel_toggle_replaces_separate_flyout() {
 fn affection_is_bounded_yields_at_copy_boundary_and_clears_on_hide() {
     let mut p = pet();
     p.sleep = 1.;
-    p.on_copy("synthetic affection concurrency".into(),None,None);
+    p.on_copy("synthetic affection concurrency".into(), None, None);
     p.advance();
     p.pet();
-    for _ in 0..100 { p.pet(); }
+    for _ in 0..100 {
+        p.pet();
+    }
     assert_eq!(p.clips.len(), 1);
     assert!(p.affection_pending);
-    assert!(p.affection.is_none(), "running copy reaches a safe end first");
+    assert!(
+        p.affection.is_none(),
+        "running copy reaches a safe end first"
+    );
     assert_eq!(p.sleep, 0.);
-    for _ in 0..14 { p.last_tick -= std::time::Duration::from_millis(100); p.advance(); }
+    for _ in 0..14 {
+        p.last_tick -= std::time::Duration::from_millis(100);
+        p.advance();
+    }
     assert!(p.affection.is_some());
     assert!(!p.affection_pending);
     p.run_action(PanelAction::ToggleCapture);
     p.pet();
-    assert!(p.affection.is_some(), "pause still permits intentional affection");
+    assert!(
+        p.affection.is_some(),
+        "pause still permits intentional affection"
+    );
     p.set_window_level(2);
     assert!(p.affection.is_none());
     assert!(!p.affection_pending);
@@ -1317,15 +1720,29 @@ fn affection_finishes_one_pending_response_and_copy_saves_during_it() {
     let mut p = pet();
     p.blink_next = f32::MAX;
     p.pet();
-    for _ in 0..100 { p.pet(); }
+    for _ in 0..100 {
+        p.pet();
+    }
     p.on_copy("saved during affection".into(), None, None);
-    assert_eq!(p.clips.len(),1);
+    assert_eq!(p.clips.len(), 1);
     assert!(p.fish.is_none());
-    for _ in 0..30 { p.last_tick -= std::time::Duration::from_millis(100); p.advance(); }
+    for _ in 0..30 {
+        p.last_tick -= std::time::Duration::from_millis(100);
+        p.advance();
+    }
     assert!(p.affection.is_none() && !p.affection_pending);
-    assert!(p.fish.is_some(), "deferred copy decorates after bounded affection");
-    for _ in 0..40 { p.last_tick -= std::time::Duration::from_millis(100); p.advance(); }
-    assert!(!p.advance(), "completed affection and copy settle without repaint");
+    assert!(
+        p.fish.is_some(),
+        "deferred copy decorates after bounded affection"
+    );
+    for _ in 0..40 {
+        p.last_tick -= std::time::Duration::from_millis(100);
+        p.advance();
+    }
+    assert!(
+        !p.advance(),
+        "completed affection and copy settle without repaint"
+    );
 }
 
 #[test]
@@ -1355,11 +1772,19 @@ fn privacy_menu_keeps_existing_clips_and_restores_excluded_sources_after_clear()
     let mut p = pet();
     p.on_copy("synthetic history".into(), Some("Editor".into()), None);
     let toggle = MenuAction::ToggleExcludedSource("Editor".into());
-    assert!(!find(&p.build_menu("HK", false), toggle.clone()).unwrap().checked);
+    assert!(
+        !find(&p.build_menu("HK", false), toggle.clone())
+            .unwrap()
+            .checked
+    );
     p.apply_menu_action(toggle.clone());
     assert_eq!(p.clips.len(), 1);
     p.clips.clear_unpinned();
-    assert!(find(&p.build_menu("HK", false), toggle.clone()).unwrap().checked);
+    assert!(
+        find(&p.build_menu("HK", false), toggle.clone())
+            .unwrap()
+            .checked
+    );
     p.apply_menu_action(toggle);
     p.on_copy("allowed again".into(), Some("editor".into()), None);
     assert_eq!(p.clips.len(), 1);
@@ -1368,8 +1793,16 @@ fn privacy_menu_keeps_existing_clips_and_restores_excluded_sources_after_clear()
 #[test]
 fn history_picks_keep_rich_and_image_payloads() {
     let mut p = pet();
-    let rich = RichFormats { html: Some("<b>test</b>".into()), rtf_b64: None };
-    p.on_copy_rich("test".into(), Some("Writer".into()), None, Some(rich.clone()));
+    let rich = RichFormats {
+        html: Some("<b>test</b>".into()),
+        rtf_b64: None,
+    };
+    p.on_copy_rich(
+        "test".into(),
+        Some("Writer".into()),
+        None,
+        Some(rich.clone()),
+    );
     let rich_id = p.clips.visible("")[0].id;
     let image = ClipImage::from_pixmap(&Pixmap::new(2, 2).unwrap()).unwrap();
     p.on_copy_image(image.clone(), Some("Paint".into()), None);
@@ -1381,7 +1814,10 @@ fn history_picks_keep_rich_and_image_payloads() {
     p.open_panel();
     let pick = p.run_action(PanelAction::Copy(image_clip.id)).unwrap();
     assert_eq!(pick.image, Some(image));
-    assert_eq!(pick.origin, Some((image_clip.id, image_clip.image_generation)));
+    assert_eq!(
+        pick.origin,
+        Some((image_clip.id, image_clip.image_generation))
+    );
     assert_eq!(p.clips.len(), 2, "copying does not consume history rows");
 }
 
@@ -1435,14 +1871,21 @@ fn closing_long_image_preview_returns_to_its_original_row_and_panel() {
         let (id, generation) = (clip.id, clip.image_generation);
         let text = "Artwork • 영수증\n".repeat(2000);
         assert!(p.clips.set_ocr_text(id, generation, &image, text.clone()));
-        if flyout { p.open_flyout(); } else { p.open_panel(); }
+        if flyout {
+            p.open_flyout();
+        } else {
+            p.open_panel();
+        }
         p.clips.add_copy("another row".into(), None);
         assert_ne!(p.panel.selected_id(&p.clips), Some(id));
         assert!(p.restore_image_preview(id, generation, flyout));
         assert_eq!(p.panel.selected_id(&p.clips), Some(id));
         assert_eq!(p.flyout_open(), flyout);
         assert_eq!(p.embedded_panel_open(), !flyout);
-        assert_eq!(p.clips.get(id).unwrap().ocr_text.as_deref(), Some(text.as_str()));
+        assert_eq!(
+            p.clips.get(id).unwrap().ocr_text.as_deref(),
+            Some(text.as_str())
+        );
         p.clips.delete(id);
         p.clips.undo_delete();
         assert!(!p.restore_image_preview(id, generation, flyout));
@@ -1453,7 +1896,9 @@ fn closing_long_image_preview_returns_to_its_original_row_and_panel() {
 fn action_cutoff_prunes_deleted_and_live_rows_before_restore_or_pin() {
     let mut p = pet();
     p.st.retention_days = 1;
-    for text in ["pinned", "live", "deleted"] { p.clips.add_copy(text.into(), None); }
+    for text in ["pinned", "live", "deleted"] {
+        p.clips.add_copy(text.into(), None);
+    }
     let ids = ["pinned", "live", "deleted"].map(|text| p.clips.visible(text)[0].id);
     let ts = p.clips.get(ids[2]).unwrap().ts;
     p.run_action_at(PanelAction::TogglePin(ids[0]), ts);
@@ -1473,11 +1918,15 @@ fn preview_reads_only_the_retained_generation_even_when_capture_is_paused() {
     p.clips.add_image(image.clone(), Some("Paint".into()));
     let clip = p.clips.visible("")[0];
     let (id, generation, ts) = (clip.id, clip.image_generation, clip.ts);
-    p.clips.set_ocr_text(id, generation, &image, "receipt".into());
+    p.clips
+        .set_ocr_text(id, generation, &image, "receipt".into());
     p.st.retention_days = 1;
     p.apply_menu_action(MenuAction::ToggleExcludedSource("Paint".into()));
     p.apply_menu_action(MenuAction::ToggleCapture);
-    assert_eq!(p.retained_ocr_text(id, generation, ts + 86_400), Some("receipt"));
+    assert_eq!(
+        p.retained_ocr_text(id, generation, ts + 86_400),
+        Some("receipt")
+    );
     assert_eq!(p.retained_ocr_text(id, generation, ts + 86_401), None);
     p.clips.delete(id);
     assert_eq!(p.retained_ocr_text(id, generation, ts), None);

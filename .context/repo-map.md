@@ -15,6 +15,7 @@ src/
                        clip/panel orchestration + scene building
   ai_workbench.rs      legacy local project/draft compatibility; no app UI entry points
   capture_policy.rs    portable source permissions shared by the watcher and UI delivery queue
+  app_manager.rs       app capture management, running-app picker and bounded local Undo
   capture_boundary.rs  action-time generation/epoch cutovers supplied by backend callbacks
   clipboard.rs         ClipStore: text/image history, tags + clips.json persistence
   clip_image.rs        bounded PNG storage, Windows DIB conversion and thumbnails
@@ -39,6 +40,7 @@ src/
                        it. Native menus (macOS NSMenu) just render it — so the
                        whole menu is unit/e2e testable without a GUI.
   platform/
+    app_catalog.rs     on-demand bounded background running-app identity snapshots
     mod.rs             selects exactly one backend by cfg
     windows.rs         native Win32 layered window + RegisterHotKey + clipboard
                        listener + global panel hotkey (default Win+Shift+V,

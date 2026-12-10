@@ -25,6 +25,7 @@ pub enum MenuAction {
     TogglePasteOnSelect,
     SetSize(usize),
     OpenCatPicker,
+    OpenAppManager,
     SetSound(u8),
     /// Window stacking: 0 = always on top, 1 = normal, 2 = hidden.
     SetWindowLevel(u8),
