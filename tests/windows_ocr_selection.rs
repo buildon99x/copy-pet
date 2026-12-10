@@ -445,16 +445,36 @@ unsafe fn history_menu_roundtrip(main: HWND) {
         }
         assert_ne!(SetWindowPos(frame, HWND_NOTOPMOST, 0, 0, 0, 0, placement), 0);
     };
+    // Embedded panels preserve this cat block's screen anchor. Do not scan
+    // the expanded panel or transient hover icons for a cat-body gesture.
+    let mut cat_bounds: RECT = std::mem::zeroed();
+    assert_ne!(GetWindowRect(main, &mut cat_bounds), 0);
+    let radius = ((cat_bounds.right - cat_bounds.left) / 30).max(4);
+    let owned_body = |point: POINT| {
+        [-radius, 0, radius].into_iter().all(|dy| {
+            [-radius, 0, radius].into_iter().all(|dx| {
+                WindowFromPoint(POINT { x: point.x + dx, y: point.y + dy }) == main
+            })
+        })
+    };
     let pet_point = || {
         wait("visible hit-testable part of the synthetic pet", || {
             pump();
-            let mut bounds: RECT = std::mem::zeroed();
-            assert_ne!(GetWindowRect(main, &mut bounds), 0);
-            (bounds.top..bounds.bottom).step_by(5).find_map(|y| {
-                (bounds.left..bounds.right).step_by(5).map(|x| POINT { x, y })
-                    .find(|pt| WindowFromPoint(*pt) == main)
-            })
+            let center = POINT { x: (cat_bounds.left + cat_bounds.right) / 2,
+                y: cat_bounds.top + (cat_bounds.bottom - cat_bounds.top) * 2 / 3 };
+            let top = cat_bounds.top + (cat_bounds.bottom - cat_bounds.top) / 4;
+            std::iter::once(center).chain((top..cat_bounds.bottom - radius).step_by(5)
+                .flat_map(|y| (cat_bounds.left + radius..cat_bounds.right - radius).step_by(5)
+                    .map(move |x| POINT { x, y })))
+                .find(|point| owned_body(*point))
         })
+    };
+    let click_pet = |buttons| {
+        let point = pet_point();
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        assert!(owned_body(point), "cat-body point lost ownership before physical input");
+        click(point, buttons);
+        point
     };
     let visible_panel = |stage: &str, open: bool| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -476,24 +496,31 @@ unsafe fn history_menu_roundtrip(main: HWND) {
     focus("A", frame_a, edit_a);
     // A posted notification does not grant the foreground rights of a user's
     // click. Deliver actual input, then wait for focus as well as window style.
-    click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
+    click_pet([MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
     visible_panel("middle-click opens embedded panel", true);
     send(main, WM_KEYDOWN, 0x24, 0); // Home selects the synthetic text row
-    click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
+    click_pet([MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
     visible_panel("middle-click closes embedded panel", false);
     focus("B", frame_b, edit_b);
-    let point = pet_point();
-    click(point, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+    let right_click = click_pet([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
     let thread = GetWindowThreadProcessId(main, null_mut());
-    wait("native popup owned by the fixture pet", || {
+    let popup_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
         pump();
         let mut info: GUITHREADINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        (GetGUIThreadInfo(thread, &mut info) != 0
+        if GetGUIThreadInfo(thread, &mut info) != 0
             && info.hwndMenuOwner == main
-            && GetForegroundWindow() == main)
-            .then_some(())
-    });
+            && GetForegroundWindow() == main { break; }
+        let mut bounds: RECT = std::mem::zeroed();
+        GetWindowRect(main, &mut bounds);
+        assert!(Instant::now() < popup_deadline,
+            "native popup missing after one physical body click: point=({},{}), hit={:?}, owner={:?}, foreground={:?}, main={main:?}, rect=({},{},{},{}), style={:#x}",
+            right_click.x, right_click.y, WindowFromPoint(right_click), info.hwndMenuOwner,
+            GetForegroundWindow(), bounds.left, bounds.top, bounds.right, bounds.bottom,
+            GetWindowLongW(main, GWL_EXSTYLE));
+        thread::sleep(Duration::from_millis(25));
+    }
     let point = menu_command_point(main, 16, pump);
     click(point, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
     visible_panel("context-menu command opens history panel", true);
@@ -523,7 +550,7 @@ unsafe fn history_menu_roundtrip(main: HWND) {
     assert_eq!(GetClipboardOwner(), main);
     assert_ne!(IsClipboardFormatAvailable(atom("HTML Format")), 0);
     assert_ne!(IsClipboardFormatAvailable(atom("Rich Text Format")), 0);
-    click(pet_point(), [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
+    click_pet([MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP]);
     visible_panel("reopen ordinary history for plain output", true);
     struct ReleaseControl;
     impl Drop for ReleaseControl {

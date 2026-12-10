@@ -22,3 +22,4 @@ before touching the related area.
 | [0012](0012-bounded-image-capture-worker.md) | Reserve raw and output bytes before copying; preserve FIFO and privacy epochs | Windows performance |
 | [0013](0013-painted-ui-accessibility-contracts.md) | Real provider actions, stable identities, Unicode editing and nonblocking focus | Accessibility / Windows output |
 | [0014](0014-gallery-reopen-decode-cost.md) | Repeated thumbnail atlas decoding consumed gallery input headroom | Gallery / performance |
+| [0015](0015-cargo-test-artifact-metadata.md) | Resolve test binaries through Cargo JSON and require fresh evidence | Validation / macOS CI |

@@ -26,8 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Test production promotion guards
-        run: python3 -m unittest discover -s tests -p test_production.py
+      - name: Test validation and production promotion guards
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Validate main release candidate
         if: startsWith(github.ref, 'refs/tags/v')
         env:

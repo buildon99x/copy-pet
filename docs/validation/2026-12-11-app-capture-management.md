@@ -57,7 +57,7 @@ identity checks or ordinary pointer-input checks were relaxed.
 
 The normally ignored own-process catalog test was also explicitly run on
 Windows and passed (one additional Native check). Its equivalent remains
-ignored in the Portable default suite. The 18 Python tests passed under
+ignored in the Portable default suite. The 23 Python tests passed under
 Ubuntu-24.04 WSL; `scripts/release.sh verify` passed. Independent source review
 found no remaining P1/P2 issue after the fixes. Linux Xvfb and macOS production
 catalog probes are connected to their existing hosted smoke workflows; current
@@ -65,13 +65,13 @@ matching-commit CI results are tracked in [draft PR #95](https://github.com/buil
 
 Final short performance samples, with no compiler running:
 
-- 2048×1536 image output: max UI reply **10.9575 ms**, zero missed 100 ms replies;
+- 2048×1536 image output: max UI reply **14.9754 ms**, zero missed 100 ms replies;
   exact PNG/DIB, cancellation after a new copy, and self-copy suppression passed.
-- Image capture: max UI reply **2.8821 ms**, zero missed replies; **328.125 ms**
+- Image capture: max UI reply **5.3723 ms**, zero missed replies; **250 ms**
   process CPU during a two-second observation. This is a short sample, not an
   idle or low-end hardware CPU guarantee.
 - 60 synthetic copies at 50 ms intervals: all 60 retained; max UI reply
-  **0.8388 ms**.
+  **1.352 ms**.
 
 Computer Use directly operated Native Korean and Portable English shipping
 binaries in separate synthetic profiles: idle/hover icons, physical cat-icon
@@ -88,6 +88,31 @@ Local logs, screenshots and synthetic evidence are under
 `cua-native-ko-manager.png`, `cua-portable-en-manager.png` and
 `cua-portable-en-escape.png`; `preview/` contains separately identified renderer
 previews of KO/EN management, picker, idle and hover controls.
+
+## CI-discovered validation repairs
+
+The first hosted run at `33db998` passed Linux X11, both Windows library/core
+suites, all new Windows UIA checks and Korean OCR. One pre-existing Native
+context-menu test timed out waiting for its popup. Its first-hit pixel selector
+could choose transient hover controls; the artifact did not record its actual
+chosen coordinate, so that specific failure's pixel cannot be proven afterward.
+The fixture now uses the unchanged closed-cat screen anchor, a body-first
+candidate and a 3×3 owned neighborhood, revalidates after pointer placement, and
+still sends one physical click. Popup ownership, foreground, the ten-second
+deadline, editor A/B contents/focus, exact formats and plain-text stripping
+remain strict. Three targeted replays and the full Native suite passed; new
+timeout diagnostics include target/hit/rectangle/style/foreground.
+
+macOS passed build, Clippy, tests, rendered assets and universal packaging, but
+the smoke helper's hardcoded `target/release/deps` search missed the runner's
+Cargo test-artifact layout. It now resolves the exact current library-test
+executable through offline/locked Cargo JSON **before** launching the smoke GUI.
+It never probes an app binary with `--list`. Missing metadata or missing fresh
+catalog evidence fails closed. Five mocked regressions cover non-`deps` paths,
+app/non-test rejection, missing executables, pre-GUI failure and stale results;
+their failures were observed before the fixes. All 23 Python checks now also
+run in the validation/release-policy CI gate. These repairs change validation
+only; the frozen product binary hashes below remain unchanged.
 
 Frozen binaries:
 

@@ -48,3 +48,12 @@ ID can survive a duplicate copy from a different source.
 For modal settings, clearing semantic keyboard focus must not consume Escape
 before the modal handles Back/Close. Exercise real keyboard dispatch after AT
 Focus, not only `Pet::panel_nav(Esc)`, to catch backend-only differences.
+
+A physical cat gesture fixture must not scan for the first opaque pixel across
+the entire window: a transient hover icon can disappear between sampling and
+input, and an expanded window can select panel content. In a fixture that never
+moves/scales the cat, retain its closed screen block, prefer an interior body
+point below the toolbar, and recheck an owned neighborhood after moving the
+pointer. Keep one physical click and exact output/focus assertions; log target,
+current hit, menu owner, bounds and foreground on failure rather than retrying
+an ambiguous click.
