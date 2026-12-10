@@ -52,8 +52,8 @@ identity checks or ordinary pointer-input checks were relaxed.
 
 | Windows build | Library | Core E2E | Actual UIA | OCR | Desktop | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| Native | 288 | 37 | 9 | 2 | 7 | 343 |
-| Portable | 282 | 37 | 5 | — | — | 324 |
+| Native | 289 | 37 | 9 | 2 | 7 | 344 |
+| Portable | 283 | 37 | 5 | — | — | 325 |
 
 The normally ignored own-process catalog test was also explicitly run on
 Windows and passed (one additional Native check). Its equivalent remains
@@ -65,13 +65,13 @@ matching-commit CI results are tracked in [draft PR #95](https://github.com/buil
 
 Final short performance samples, with no compiler running:
 
-- 2048×1536 image output: max UI reply **14.9754 ms**, zero missed 100 ms replies;
+- 2048×1536 image output: max UI reply **17.5319 ms**, zero missed 100 ms replies;
   exact PNG/DIB, cancellation after a new copy, and self-copy suppression passed.
-- Image capture: max UI reply **5.3723 ms**, zero missed replies; **250 ms**
+- Image capture: max UI reply **6.2503 ms**, zero missed replies; **156.25 ms**
   process CPU during a two-second observation. This is a short sample, not an
   idle or low-end hardware CPU guarantee.
 - 60 synthetic copies at 50 ms intervals: all 60 retained; max UI reply
-  **1.352 ms**.
+  **1.7334 ms**.
 
 Computer Use directly operated Native Korean and Portable English shipping
 binaries in separate synthetic profiles: idle/hover icons, physical cat-icon
@@ -88,6 +88,16 @@ Local logs, screenshots and synthetic evidence are under
 `cua-native-ko-manager.png`, `cua-portable-en-manager.png` and
 `cua-portable-en-escape.png`; `preview/` contains separately identified renderer
 previews of KO/EN management, picker, idle and hover controls.
+
+A final first-use check found the gesture caption overpainting the icon-name
+tooltip. `tooltip-red.log` records the failing pixel comparison. The caption
+now yields only while an icon's tooltip is present, without changing onboarding
+state. KO/EN checks cover both icons; Computer Use inspected the new Native KO
+and Portable EN first-use profiles, verified the names and guidance restoration
+after leaving the icon, and exited normally. Both profiles retained zero clips
+and `onboarded=false`. Clean actual Portable screenshots are
+`cua-first-portable-en-choose.png` and `cua-first-portable-en-clipboard.png`;
+first-use renderer variants are separately named under `preview/`.
 
 ## CI-discovered validation repairs
 
@@ -112,14 +122,14 @@ catalog evidence fails closed. Five mocked regressions cover non-`deps` paths,
 app/non-test rejection, missing executables, pre-GUI failure and stale results;
 their failures were observed before the fixes. All 23 Python checks now also
 run in the validation/release-policy CI gate. These repairs change validation
-only; the frozen product binary hashes below remain unchanged.
+only; the separate first-use rendering fix is recorded above.
 
 Frozen binaries:
 
 - Native: 13,242,368 bytes; SHA-256
-  `00F3BCED66842F24DB8487940E2EA1AB50DB94EC18B1AE15D7FA5C2A089C624D`.
+  `528458B3B758E74CA46DF88B08EE3B933940ACA7678914F388DCFE033231348E`.
 - Portable: 13,258,240 bytes; SHA-256
-  `DBA2FCF602AB3A35078D90E63FDE3CDFB1E7640F75711AEB330A4DC3B0F3BBC4`.
+  `765E3547DF43B14EDE594AE9A39E54AB34ADECC9BE8E66CBCD6E9D1B841A15EF`.
 
 ## Limits
 

@@ -1938,7 +1938,7 @@ impl Pet {
             None => 0.0,
         };
 
-        // Teach local affection and movement; entry buttons remain after onboarding.
+        // Teach local affection and movement; controls remain available on hover.
         let hint_text = self
             .show_hint()
             .then(|| i18n::t(self.lang(), Msg::CompanionGuide));

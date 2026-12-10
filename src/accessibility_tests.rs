@@ -81,6 +81,30 @@ fn idle_header_is_transparent_and_local_hover_or_keyboard_reveals_icons() {
 }
 
 #[test]
+fn first_use_tooltips_match_onboarded_tooltips_in_both_languages() {
+    for lang in [Lang::En, Lang::Ko] {
+        for (x, width) in crate::render::COMPANION_BUTTONS {
+            let mut pet = pet();
+            pet.st.set_lang(lang);
+            pet.st.onboarded = false;
+            pet.set_cursor((x + width / 2.0) * pet.scale(), 21.0 * pet.scale());
+            let (w, h) = pet.canvas_size();
+            let mut first = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+            pet.render(&mut first);
+            pet.st.onboarded = true;
+            let mut learned = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+            pet.render(&mut learned);
+            for y in (39.0 * pet.scale()).ceil() as u32..(56.0 * pet.scale()).floor() as u32 {
+                for px in 0..w as u32 {
+                    assert_eq!(first.pixel(px, y), learned.pixel(px, y),
+                        "first-use guidance must not cover either localized icon tooltip");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn manager_is_modal_localized_and_preserves_history_and_stale_app_identity() {
     for lang in [Lang::En, Lang::Ko] {
         let mut pet = pet();

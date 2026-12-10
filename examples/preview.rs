@@ -520,10 +520,17 @@ fn main() {
         let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
         p.render(&mut pm);
         save(&pm, &dir, &format!("companion-idle-{}", lang.code()));
+        p.st.onboarded = false;
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-first-idle-{}", lang.code()));
         p.set_hover(true);
         p.set_cursor(23.0 * p.scale(), 21.0 * p.scale());
         p.render(&mut pm);
         save(&pm, &dir, &format!("companion-hover-{}", lang.code()));
+        p.set_cursor(217.0 * p.scale(), 21.0 * p.scale());
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-first-clipboard-tooltip-{}", lang.code()));
+        p.st.onboarded = true;
         p.set_hover(false);
         p.clear_cursor();
         p.set_app_capture("synthetic.editor", false);

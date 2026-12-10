@@ -57,3 +57,8 @@ point below the toolbar, and recheck an owned neighborhood after moving the
 pointer. Keep one physical click and exact output/focus assertions; log target,
 current hit, menu owner, bounds and foreground on failure rather than retrying
 an ambiguous click.
+
+Inspect both first-use and already-onboarded overlays: a gesture guide painted
+after a hover tooltip can hide the very control names new users need. Yield the
+guide while an icon name is shown, restore it on pointer departure, and compare
+both localized tooltip regions plus an actual first-profile walkthrough.

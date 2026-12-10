@@ -391,10 +391,10 @@ fn draw_scene(pm: &mut Pixmap, sc: &Scene, scale: f32, density: f32) {
         }
     }
 
-    // First-run gesture guidance beneath the persistent entry controls.
+    // First-run gesture guidance yields to a hovered icon's explicit name.
     // Only shown while the panel is closed, so `cv` here is scale-only (origin
     // is (0,0)) and these are window coordinates.
-    if let Some(hint) = sc.hotkey_hint {
+    if let Some(hint) = sc.hotkey_hint.filter(|_| sc.companion_hover.is_none()) {
         let w = (sysfont::measure(hint, 1.5) + 12.0).min(CANVAS_W - 8.0);
         let x = (CANVAS_W - w) / 2.0;
         let label = sysfont::truncate_to_width(hint, 1.5, w - 12.0);
