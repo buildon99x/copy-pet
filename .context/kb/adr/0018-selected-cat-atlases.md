@@ -49,3 +49,39 @@ detailed art does not grow when switching cats. Each art revision requires
 checking contours, baseline, anatomy, mouth alignment, copy timing, small sizes
 and bright/dark backgrounds. Native Windows behavior requires OS-level checking
 in addition to cross-target builds and Linux desktop smoke tests.
+
+## 2026-12-06: Retain the compact gallery asset bundle
+
+Gallery construction decoded twelve complete atlases for thumbnails on every
+open, plus one atlas for the selected preview. A headless release benchmark on
+one logical CPU at BelowNormal measured a 75.92 ms median Pet gallery open;
+twelve thumbnail decodes and resampling accounted for 66.15 ms. This left too
+little scheduling headroom for the strict 100 ms native input budget.
+
+`Pet` now owns one compact pixel bundle for its lifetime, lazily constructed on
+the first gallery open. Ownership moves into `CatPicker` while open and back to
+`Pet` on close. The bundle contains twelve 96×72 thumbnails (331,776 bytes) and
+one current-kind twenty-frame 120×90 preview (864,000 bytes), totaling 1,195,776
+pixel bytes. A different highlighted or persisted cat replaces that one reduced
+preview; it never adds another per-kind cache. The selected detailed `CatArt`
+ownership and existing twenty-to-twenty-four-frame loader limit are unchanged.
+
+Only pixels and their preview-kind key are retained. Every open creates fresh
+picker selection from the persisted current cat, mode, timing and geometry;
+the panel cursor is cleared. No startup preload, background task, detailed
+atlas cache, asset changes, dependency or drawing-quality change is added.
+Reopening an unchanged kind performs no PNG decode. Reopening after previewing
+another cat without applying it performs one preview decode, not twelve new
+thumbnail decodes. The first open remains synchronous and must be measured.
+
+Tests count decodes on the calling test thread, compare full rendered gallery
+pixels in both languages and densities, cover close routes and cat changes,
+and verify the exact compact and detailed pixel budgets. A new native binary
+still requires actual responsiveness and long-run validation; the failed old
+two-hour run is not converted into a pass by this optimization.
+
+The same headless CPU-mask-0x1/BelowNormal comparison measured 10.15 ms median
+and 11.67 ms maximum for thirty reopenings after the soak's next-cat/copy-preview
+and cancel pattern. The first lazy open took 75.44 ms. Warm gallery painting
+remained 0.77 ms median. These isolate construction costs; native scheduling,
+presentation and the unchanged long-run deadline still need separate evidence.

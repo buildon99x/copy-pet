@@ -169,14 +169,20 @@ pub enum PanelAction {
     ToggleLang,
     /// Switch the clip list between the compact list and roomy cards.
     ToggleView,
+    OpenAppManager,
+    /// Change the identifiable source app of this current clip, after revalidation.
+    SetSourceCapture(u64, bool),
+    UndoAppCapture,
     Close,
 }
 
 /// Keyboard navigation keys forwarded by the backends while the panel is open.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum NavKey {
     /// Legacy workbench navigation for offline tooling; no app shortcut binds it.
     Workbench,
+    AppManager,
+    UndoAppCapture,
     Up,
     Down,
     PageUp,
@@ -216,6 +222,11 @@ pub enum PanelDrag {
 }
 
 pub struct Panel {
+    /// Mirrored privacy policy for explicit source actions; Pet owns mutations.
+    pub excluded_sources: Vec<String>,
+    pub capture_undo: Option<(String, bool)>,
+    #[cfg(all(windows, not(feature = "portable")))]
+    pub(crate) ocr_status: Option<(u64, u64, crate::i18n::ImageTextMessage)>,
     pub ai_view: Option<crate::ai_workbench::View>,
     pub ai_adding: bool,
     pub open: bool,
@@ -270,6 +281,10 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Panel {
         Panel {
+            excluded_sources: Vec::new(),
+            capture_undo: None,
+            #[cfg(all(windows, not(feature = "portable")))]
+            ocr_status: None,
             open: false,
             standalone: false,
             query: String::new(),
@@ -303,6 +318,23 @@ struct ViewCache {
 }
 
 impl Panel {
+    pub fn app_manager_bounds(&self) -> Rect {
+        let l = self.active_layout();
+        Rect { x: l.row_x + l.row_w - 82.0, y: l.footer_y, w: 82.0, h: 15.0 }
+    }
+
+    pub fn source_capture_enabled(&self, source: &str) -> bool {
+        !self.excluded_sources.iter().any(|excluded| crate::clipboard::eq_ci(excluded, source))
+    }
+
+    pub fn capture_undo_bounds(&self) -> Rect {
+        let apps = self.app_manager_bounds();
+        Rect { x: apps.x - 53.0, y: apps.y, w: 49.0, h: apps.h }
+    }
+
+    pub fn row_action_width(&self, clip: &Clip) -> f32 {
+        (3.0 + if clip.source.as_deref().is_some_and(|s| !s.trim().is_empty()) { 1.0 } else { 0.0 }) * ACT_ZONE
+    }
     /// Panel with persisted card geometry (clamped to sane bounds).
     pub fn with_geometry(w: f32, h: f32, off: (f32, f32)) -> Panel {
         let (w, h, ox, oy) = clamp_geometry(w, h, off.0, off.1);
@@ -643,6 +675,14 @@ impl Panel {
             });
         }
         self.clear_armed = false;
+        let apps = self.app_manager_bounds();
+        if (apps.x..apps.x + apps.w).contains(&x) && (apps.y..apps.y + apps.h).contains(&y) {
+            return Some(PanelAction::OpenAppManager);
+        }
+        let undo = self.capture_undo_bounds();
+        if self.capture_undo.is_some() && (undo.x..undo.x + undo.w).contains(&x) && (undo.y..undo.y + undo.h).contains(&y) {
+            return Some(PanelAction::UndoAppCapture);
+        }
         if on_btn(l.btn_close_x) {
             return Some(PanelAction::Close);
         }
@@ -677,6 +717,11 @@ impl Panel {
                 if x > right - 3.0 * ACT_ZONE {
                     self.begin_tags(id, store);
                     return None;
+                }
+                if x > right - 4.0 * ACT_ZONE {
+                    if let Some(source) = visible[i].source.as_deref().filter(|s| !s.trim().is_empty()) {
+                        return Some(PanelAction::SetSourceCapture(id, !self.source_capture_enabled(source)));
+                    }
                 }
                 // body of an expanded row: copy it and collapse the actions
                 self.expanded = None;
@@ -724,7 +769,7 @@ impl Panel {
         }
     }
 
-    fn selected_id(&self, store: &ClipStore) -> Option<u64> {
+    pub(crate) fn selected_id(&self, store: &ClipStore) -> Option<u64> {
         self.visible(store).get(self.sel).map(|c| c.id)
     }
 
@@ -757,6 +802,8 @@ impl Panel {
             self.expanded = None;
         }
         match key {
+            NavKey::AppManager => return Some(PanelAction::OpenAppManager),
+            NavKey::UndoAppCapture => return Some(PanelAction::UndoAppCapture),
             NavKey::SelectAll | NavKey::Workbench => return None,
             NavKey::Tags => unreachable!(),
             NavKey::Up => {
@@ -845,6 +892,32 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::clipboard::ClipStore;
+
+    #[test]
+    fn app_capture_entry_and_context_action_are_explicit_and_keep_tag_zone() {
+        let mut panel = Panel::default();
+        panel.toggle();
+        let mut store = ClipStore::default();
+        store.add_copy("synthetic app clip".into(), Some("Editor".into()));
+        let id = store.by_index(0).unwrap().id;
+        let apps = panel.app_manager_bounds();
+        assert_eq!(panel.click(apps.x + apps.w / 2.0, apps.y + 7.0, &store), Some(PanelAction::OpenAppManager));
+        let l = panel.active_layout();
+        let y = l.rows_y + l.row_h / 2.0;
+        let x = l.row_x + l.row_w - 3.5 * ACT_ZONE;
+        panel.expanded = Some(id);
+        assert_eq!(panel.click(x, y, &store), Some(PanelAction::SetSourceCapture(id, false)));
+        panel.excluded_sources.push("editor".into());
+        assert_eq!(panel.click(x, y, &store), Some(PanelAction::SetSourceCapture(id, true)));
+        assert_eq!(panel.click(l.row_x + l.row_w - 2.5 * ACT_ZONE, y, &store), None);
+        assert_eq!(panel.tag_edit.as_ref().map(|(id, _)| *id), Some(id));
+        panel.tag_edit = None;
+        let mut unknown = ClipStore::default();
+        unknown.add_copy("synthetic unknown source".into(), None);
+        let unknown_id = unknown.by_index(0).unwrap().id;
+        panel.expanded = Some(unknown_id);
+        assert_eq!(panel.click(x, y, &unknown), Some(PanelAction::Copy(unknown_id)));
+    }
 
     fn store(n: usize) -> ClipStore {
         let mut s = ClipStore::default();

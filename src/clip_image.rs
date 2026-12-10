@@ -15,12 +15,49 @@ pub struct ClipImage {
     pub png_b64: String,
 }
 
+/// A validated image and its small render-ready preview. Full-resolution
+/// pixels are discarded by the constructor, never retained in history.
+pub(crate) struct PreparedImage {
+    image: ClipImage,
+    thumbnail: Option<Pixmap>,
+}
+
+impl PreparedImage {
+    #[cfg(any(test, all(windows, not(feature = "portable"))))]
+    pub(crate) fn from_png(bytes: &[u8]) -> Option<Self> {
+        Self::from_pixels(ClipImage::png_pixels(bytes)?)
+    }
+
+    #[cfg(all(windows, not(feature = "portable")))]
+    pub(crate) fn from_dib(bytes: &[u8]) -> Option<Self> {
+        Self::from_pixels(ClipImage::dib_pixels(bytes)?)
+    }
+
+    #[cfg(any(test, all(windows, not(feature = "portable"))))]
+    fn from_pixels(pixels: Pixmap) -> Option<Self> {
+        Some(Self { image: ClipImage::from_pixmap(&pixels)?, thumbnail: thumbnail_pixels(&pixels) })
+    }
+
+    pub(crate) fn from_image(image: ClipImage) -> Option<Self> {
+        let pixels = image.pixmap()?;
+        Some(Self { image, thumbnail: thumbnail_pixels(&pixels) })
+    }
+
+    pub(crate) fn into_parts(self) -> (ClipImage, Option<Pixmap>) {
+        (self.image, self.thumbnail)
+    }
+}
+
 fn dimensions_ok(w: u32, h: u32) -> bool {
     w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS
 }
 
 impl ClipImage {
     pub fn from_png(bytes: &[u8]) -> Option<Self> {
+        Self::from_pixmap(&Self::png_pixels(bytes)?)
+    }
+
+    fn png_pixels(bytes: &[u8]) -> Option<Pixmap> {
         // Inspect dimensions before the PNG decoder allocates a pixel buffer.
         if bytes.len() > MAX_IMAGE_BYTES
             || bytes.get(..8)? != b"\x89PNG\r\n\x1a\n"
@@ -33,8 +70,7 @@ impl ClipImage {
         if !dimensions_ok(w, h) {
             return None;
         }
-        let pm = Pixmap::decode_png(bytes).ok()?;
-        Self::from_pixmap(&pm)
+        Pixmap::decode_png(bytes).ok()
     }
 
     pub fn from_pixmap(pm: &Pixmap) -> Option<Self> {
@@ -71,31 +107,16 @@ impl ClipImage {
     }
 
     pub fn thumbnail(&self) -> Option<Pixmap> {
-        let src = self.pixmap()?;
-        let scale = (72.0 / src.width() as f32)
-            .min(48.0 / src.height() as f32)
-            .min(1.0);
-        let mut dst = Pixmap::new(
-            (src.width() as f32 * scale).round().max(1.0) as u32,
-            (src.height() as f32 * scale).round().max(1.0) as u32,
-        )?;
-        dst.draw_pixmap(
-            0,
-            0,
-            src.as_ref(),
-            &PixmapPaint {
-                quality: FilterQuality::Bilinear,
-                ..Default::default()
-            },
-            Transform::from_scale(scale, scale),
-            None,
-        );
-        Some(dst)
+        thumbnail_pixels(&self.pixmap()?)
     }
 
     /// BITMAPINFOHEADER / V4 / V5, 24-bit RGB or 32-bit RGB/bitfields.
     /// DIB rows may be padded or bottom-up. No native handles are used here.
     pub fn from_dib(bytes: &[u8]) -> Option<Self> {
+        Self::from_pixmap(&Self::dib_pixels(bytes)?)
+    }
+
+    fn dib_pixels(bytes: &[u8]) -> Option<Pixmap> {
         let u16_at = |i| Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?));
         let u32_at = |i| Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
         let header = u32_at(0)? as usize;
@@ -176,7 +197,7 @@ impl ClipImage {
                 dst[3] = a;
             }
         }
-        Self::from_pixmap(&pm)
+        Some(pm)
     }
 
     /// Opaque 24-bit CF_DIB for apps without PNG support. Composite alpha on
@@ -202,6 +223,16 @@ impl ClipImage {
         }
         Some(out)
     }
+}
+
+pub(crate) fn thumbnail_pixels(src: &Pixmap) -> Option<Pixmap> {
+    let scale = (72.0 / src.width() as f32).min(48.0 / src.height() as f32).min(1.0);
+    let mut dst = Pixmap::new((src.width() as f32 * scale).round().max(1.0) as u32,
+        (src.height() as f32 * scale).round().max(1.0) as u32)?;
+    dst.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint {
+        quality: FilterQuality::Bilinear, ..Default::default()
+    }, Transform::from_scale(scale, scale), None);
+    Some(dst)
 }
 
 #[cfg(test)]

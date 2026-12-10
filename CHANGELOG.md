@@ -16,6 +16,33 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 
 ## [Unreleased]
 
+- Ignore modified or repeated local preference shortcuts.
+- Apply clipboard generation cutovers at privacy/history actions so old private copies stay skipped and new permitted copies are not lost before the next poll.
+- Respect Num Lock navigation keys in portable panels while keeping numeric input available.
+
+### Added
+- Manage app copy capture with explicit switches, add running apps without copying first, and change a source's capture directly from a history row.
+- Use screen readers to browse the companion, cat gallery, clipboard history and tags. Ctrl+F6 starts control navigation with Tab and Shift+Tab, with a visible focus outline.
+- Hover over the companion to reveal cat-selection and clipboard icons with tooltips; keyboard and screen-reader navigation retain access. Preview each cat's quiet petting response before choosing.
+- Recognize text in a selected Windows clipboard image locally, search its words, preview the result, or copy the extracted text.
+- Exclude future clipboard captures by application and automatically remove unpinned clips after 1, 7 or 30 days. Windows and macOS also skip supported confidential clipboard markers.
+
+### Fixed
+- Open the cat gallery faster when returning to it, while keeping the selected cat and preview up to date.
+- Avoid duplicate search characters and unintended shortcuts when a portable window gains focus while a key is already held.
+- Select and replace the complete search query with Ctrl/Cmd+A, including Korean and emoji text, without requiring control navigation mode.
+- Keep Windows image output responsive while large images are prepared, and cancel stale output when the clipboard or destination changes.
+- Make gallery selection and preview modes easier to see, increase gallery label sizes, and give empty/search/paused clipboard states a useful next step.
+- Keep clipboard reading surfaces opaque over busy desktops and first-use guidance readable on dark backgrounds.
+- Accept normal Ctrl/Cmd+V in search and tag editors.
+- Restore the Windows tray and cat menu's checked Paste on select setting for the embedded clipboard panel.
+- Keep Windows responsive while preparing large clipboard images and their thumbnails, and avoid repeated image decoding when opening history or pasting images.
+- Require a single unmodified function-key press for Windows image-text commands, preventing held keys and modified shortcuts from running those actions accidentally.
+- Clarify that Paste on select controls the embedded panel and label the panel hotkey menu as a change action.
+
+### Removed
+- Removed the paste queue and its dedicated shortcuts from development builds.
+
 ## [2.5.4] - 2026-11-04
 
 ### Changed

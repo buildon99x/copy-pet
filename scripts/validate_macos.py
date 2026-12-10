@@ -13,9 +13,58 @@ import sys
 import time
 
 
+def catalog_test_executable():
+    """Ask Cargo for the current library-test artifact before launching GUI.
+
+    Artifact locations vary across Cargo versions. Compiler metadata identifies
+    the test target without executing or guessing any app/main binary.
+    """
+    build = subprocess.run(
+        ["cargo", "test", "--offline", "--locked", "--release", "--lib", "--no-run", "--message-format=json"],
+        capture_output=True, text=True, check=True, timeout=180)
+    candidates = set()
+    for line in build.stdout.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict) or record.get("reason") != "compiler-artifact":
+            continue
+        target = record.get("target", {})
+        if (target.get("name") != "clipcat" or "lib" not in target.get("kind", [])
+                or record.get("profile", {}).get("test") is not True):
+            continue
+        executable = record.get("executable")
+        if isinstance(executable, str) and Path(executable).is_file():
+            candidates.add(Path(executable).resolve())
+    if len(candidates) != 1:
+        raise RuntimeError("Cargo did not identify one existing current native library-test executable.")
+    return candidates.pop()
+
+
+def validate_catalog(output, pid, test_executable=None):
+    """Run only the library-test executable identified by Cargo metadata."""
+    executable = catalog_test_executable() if test_executable is None else Path(test_executable).resolve()
+    if not executable.is_file():
+        raise RuntimeError("The current native library-test executable is missing.")
+    test_name = "platform::app_catalog::tests::mac_catalog_finds_known_fixture_application"
+    environment = dict(os.environ, CLIPCAT_CATALOG_FIXTURE_PID=str(pid))
+    result_path = output / "catalog-result.json"
+    result_path.unlink(missing_ok=True)
+    with (output / "catalog-test.log").open("w") as log:
+        subprocess.run([str(executable), "--ignored", "--exact", test_name, "--nocapture"],
+                       env=environment, stdout=log, stderr=log, check=True, timeout=30)
+    if not result_path.is_file():
+        raise RuntimeError("The catalog regression produced no fresh evidence file.")
+    result = json.loads(result_path.read_text())
+    assert result["known_fixture_pid"] == pid and result["production_catalog_verified"], result
+    return result
+
+
 def main():
     if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Run this smoke test only on an ephemeral macOS CI runner.")
+    test_executable = catalog_test_executable()
     output = Path(os.environ["RUNNER_TEMP"]) / "clipcat-macos-validation"
     output.mkdir(parents=True, exist_ok=True)
     profile = Path.home() / "Library/Application Support/ClipCat"
@@ -35,6 +84,7 @@ def main():
             time.sleep(3)
             if app.poll() is not None:
                 raise RuntimeError(f"macOS app exited during startup: {app.returncode}")
+            result["app_catalog"] = validate_catalog(output, app.pid, test_executable)
             for token in tokens:
                 subprocess.run(["pbcopy"], input=token.encode(), check=True)
                 time.sleep(1.3)

@@ -30,6 +30,8 @@ fn base_scene(lang: Lang) -> Scene<'static> {
         fish: None,
         toast: None,
         hotkey_hint: None,
+        companion_controls: true,
+        companion_hover: None,
         lang,
         origin: (0.0, 0.0),
     }
@@ -73,6 +75,9 @@ fn main() {
         store.add_image(clipcat::clip_image::ClipImage::from_pixmap(&image).unwrap(), Some("SnippingTool".into()));
         let id = store.visible("").iter().find(|c| c.image.is_some()).unwrap().id;
         store.set_tags(id, "디자인, 참고");
+        let clip = store.get(id).unwrap();
+        let (generation, captured) = (clip.image_generation, clip.image.clone().unwrap());
+        store.set_ocr_text(id, generation, &captured, "Receipt 12345 · 영수증".into());
         // Keep the image ahead of the demo's pinned text for this preview.
         store.toggle_pin(id);
         for (lang,name) in [(Lang::Ko,"8-images-tags-ko"),(Lang::En,"8-images-tags-en")] {
@@ -150,7 +155,8 @@ fn main() {
         (Lang::Ko, "클립보드: WIN+SHIFT+V", "2b-hint-ko"),
     ] {
         let mut sc = base_scene(lang);
-        sc.hotkey_hint = Some(hint);
+        let _ = hint;
+        sc.hotkey_hint = Some(clipcat::i18n::t(lang, clipcat::i18n::Msg::CompanionGuide));
         let mut pm = Pixmap::new(240, 256).unwrap();
         render::render_card(&mut pm, &sc, 1.0);
         save(&pm, &dir, name);
@@ -440,6 +446,27 @@ fn main() {
             save(&pm, &dir, &format!("9-ai-{mode}-{}", lang.code()));
         }
     }
+    for lang in [Lang::En, Lang::Ko] {
+        let store = demo_store();
+        let mut panel = Panel::default();
+        panel.toggle();
+        panel.standalone = true;
+        let layout = panel.active_layout();
+        let mut pm = Pixmap::new(layout.canvas_w as u32, layout.canvas_h as u32).unwrap();
+        render::draw_panel(
+            &mut pm,
+            &PanelView {
+                panel: &panel,
+                store: &store,
+                lang,
+                capture: true,
+                hint: "",
+                caret: false,
+            },
+        );
+        save(&pm, &dir, &format!("history-standalone-{}", lang.code()));
+    }
+
     // Illustrated ragdoll: every motion frame, all pet sizes, and the persistent
     // pause marker. These are renderer previews, distinct from live captures.
     for frame in 0..16 {
@@ -480,6 +507,61 @@ fn main() {
         let mut pm=Pixmap::new(w as u32,h as u32).unwrap();
         p.render_card(&mut pm);
         save(&pm,&dir,&format!("11-cat-picker-{}",lang.code()));
+        p.panel_char('4');
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        p.render_card(&mut pm);
+        save(&pm,&dir,&format!("11-cat-petting-{}",lang.code()));
+    }
+    for lang in [Lang::En, Lang::Ko] {
+        let mut p = clipcat::pet::Pet::new(clipcat::state::Persist::default());
+        p.st.set_lang(lang);
+        p.st.onboarded = true;
+        let (w, h) = p.canvas_size();
+        let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-idle-{}", lang.code()));
+        p.st.onboarded = false;
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-first-idle-{}", lang.code()));
+        p.set_hover(true);
+        p.set_cursor(23.0 * p.scale(), 21.0 * p.scale());
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-hover-{}", lang.code()));
+        p.set_cursor(217.0 * p.scale(), 21.0 * p.scale());
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("companion-first-clipboard-tooltip-{}", lang.code()));
+        p.st.onboarded = true;
+        p.set_hover(false);
+        p.clear_cursor();
+        p.set_app_capture("synthetic.editor", false);
+        p.set_app_capture("synthetic.browser", false);
+        p.set_app_capture("synthetic.browser", true);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        p.open_app_manager();
+        let (w, h) = p.canvas_size();
+        let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("app-manager-{}", lang.code()));
+        p.apply_accessibility_command(clipcat::accessibility::Command::AppPicker);
+        if let Some(token) = p.take_app_catalog_request() {
+            p.receive_app_catalog(token, Ok(vec![
+                clipcat::app_manager::CaptureApp { source: "synthetic.notes".into(), name: "Notes · 메모장".into() },
+                clipcat::app_manager::CaptureApp { source: "synthetic.browser".into(), name: "Browser · 브라우저".into() },
+            ]));
+        }
+        p.render(&mut pm);
+        save(&pm, &dir, &format!("app-picker-{}", lang.code()));
+    }
+    for lang in [Lang::En, Lang::Ko] {
+        for state in ["empty", "paused", "no-match"] {
+            let mut panel = Panel::default(); panel.toggle(); panel.standalone=true;
+            let mut store = ClipStore::default();
+            if state=="no-match" { store.add_copy("synthetic memory".into(),None); panel.query="missing".into(); }
+            let lt=panel.active_layout();
+            let mut pm=Pixmap::new(lt.canvas_w as u32,lt.canvas_h as u32).unwrap();
+            render::draw_panel(&mut pm,&PanelView {panel:&panel,store:&store,lang,capture:state!="paused",hint:"",caret:false});
+            save(&pm,&dir,&format!("companion-{state}-{}",lang.code()));
+        }
     }
     for kind in clipcat::cat::CatKind::ALL {
         let began=std::time::Instant::now();

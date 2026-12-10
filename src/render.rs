@@ -16,6 +16,13 @@ use tiny_skia::{
 pub const CANVAS_W: f32 = 240.0;
 pub const CANVAS_H: f32 = 256.0;
 
+/// Hover controls use the cat's existing clear top margin, outside its silhouette.
+pub const COMPANION_BUTTONS: [(f32, f32); 2] = [(8.0, 30.0), (202.0, 30.0)];
+pub fn companion_button_at(x: f32, y: f32) -> Option<usize> {
+    if !(6.0..36.0).contains(&y) { return None; }
+    COMPANION_BUTTONS.iter().position(|(left, width)| (*left..left+width).contains(&x))
+}
+
 // palette
 const OUTLINE: (u8, u8, u8, u8) = (84, 72, 58, 255);
 const TEXT: (u8, u8, u8, u8) = (84, 72, 58, 255);
@@ -146,9 +153,11 @@ pub struct Scene<'a> {
     pub particles: &'a [Particle],
     pub fish: Option<FishView<'a>>,
     pub toast: Option<(&'a str, f32)>,
-    /// First-run guidance banner (the panel hotkey) shown above the cat until
+    /// First-run companion gesture guidance shown above the cat until
     /// the user opens the panel for the first time; `None` afterwards.
     pub hotkey_hint: Option<&'a str>,
+    pub companion_controls: bool,
+    pub companion_hover: Option<usize>,
     pub lang: Lang,
     /// Top-left of the cat canvas inside the window canvas (non-zero when
     /// the clipboard panel is open).
@@ -174,7 +183,7 @@ fn oval(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
     pb.finish()
 }
 
-fn round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let k = 0.5523 * r;
     let mut pb = PathBuilder::new();
@@ -330,6 +339,42 @@ fn draw_scene(pm: &mut Pixmap, sc: &Scene, scale: f32, density: f32) {
         draw_particle(&mut cv, p);
     }
 
+    if sc.companion_controls {
+        for (index, (x, width)) in COMPANION_BUTTONS.into_iter().enumerate() {
+            let button = round_rect(x, 6.0, width, 30.0, 10.0);
+            cv.fill(&button, if sc.companion_hover == Some(index) {
+                (224, 232, 238, 255)
+            } else if index == 0 { (250, 240, 222, 255) } else { (237, 243, 249, 255) });
+            cv.stroke(&button, fade(OUTLINE, 0.65), 1.2);
+            let (cx, cy) = (x + width / 2.0, 21.0);
+            if index == 0 {
+                let mut ears = PathBuilder::new();
+                ears.move_to(cx - 8.0, cy - 2.0);
+                ears.line_to(cx - 8.0, cy - 9.0);
+                ears.line_to(cx - 2.0, cy - 5.0);
+                ears.line_to(cx + 2.0, cy - 5.0);
+                ears.line_to(cx + 8.0, cy - 9.0);
+                ears.line_to(cx + 8.0, cy - 2.0);
+                cv.fill(&oval(cx, cy + 1.0, 8.0, 7.0), (234, 202, 162, 255));
+                cv.stroke(&oval(cx, cy + 1.0, 8.0, 7.0), TEXT, 1.3);
+                cv.stroke(&ears.finish(), TEXT, 1.3);
+                for dx in [-3.0, 3.0] { cv.fill(&oval(cx + dx, cy, 0.9, 1.1), TEXT); }
+                cv.line(&[(cx - 1.5, cy + 3.0), (cx, cy + 4.0), (cx + 1.5, cy + 3.0)], TEXT, 1.1);
+            } else {
+                cv.stroke(&round_rect(cx - 6.5, cy - 8.0, 13.0, 17.0, 2.2), TEXT, 1.5);
+                cv.fill(&round_rect(cx - 3.5, cy - 10.0, 7.0, 4.0, 1.0), TEXT);
+                for dy in [-2.0, 2.0, 6.0] { cv.line(&[(cx - 3.5, cy + dy), (cx + 3.5, cy + dy)], TEXT, 1.2); }
+            }
+        }
+        if let Some(index) = sc.companion_hover.filter(|index| *index < 2) {
+            let label = t(sc.lang, if index == 0 { Msg::CompanionChoose } else { Msg::CompanionClipboard });
+            let width = (sysfont::measure(label, 1.4) + 12.0).min(CANVAS_W - 8.0);
+            let x = (COMPANION_BUTTONS[index].0 + 15.0 - width / 2.0).clamp(4.0, CANVAS_W - width - 4.0);
+            cv.fill(&round_rect(x, 39.0, width, 17.0, 5.0), (54, 47, 38, 245));
+            cv.ui_text(label, x + 6.0, 42.0, 1.4, (250, 248, 244, 255));
+        }
+    }
+
     // toast pill. Clamp the pill to the canvas and truncate the text to fit,
     // mirroring the hotkey-hint block below — a long toast (e.g. the macOS
     // "enable Accessibility" instruction or a hotkey fallback notice) would
@@ -339,24 +384,25 @@ fn draw_scene(pm: &mut Pixmap, sc: &Scene, scale: f32, density: f32) {
             let w = (sysfont::measure(text, 2.0) + 20.0).min(CANVAS_W - 8.0);
             let x = (CANVAS_W - w) / 2.0;
             let label = sysfont::truncate_to_width(text, 2.0, w - 20.0);
-            let pill = round_rect(x, 30.0, w, 20.0, 9.0);
+            let pill = round_rect(x, 62.0, w, 20.0, 9.0);
             cv.fill(&pill, fade((255, 233, 168, 255), a));
             cv.stroke(&pill, fade(OUTLINE, a), 2.0);
-            cv.ui_text(&label, x + 10.0, 33.0, 2.0, fade(TEXT, a));
+            cv.ui_text(&label, x + 10.0, 65.0, 2.0, fade(TEXT, a));
         }
     }
 
-    // first-run hotkey hint: a pill in the clear space above the cat's ears.
+    // First-run gesture guidance yields to a hovered icon's explicit name.
     // Only shown while the panel is closed, so `cv` here is scale-only (origin
     // is (0,0)) and these are window coordinates.
-    if let Some(hint) = sc.hotkey_hint {
-        let w = (sysfont::measure(hint, 1.7) + 22.0).min(CANVAS_W - 8.0);
+    if let Some(hint) = sc.hotkey_hint.filter(|_| sc.companion_hover.is_none()) {
+        let w = (sysfont::measure(hint, 1.5) + 12.0).min(CANVAS_W - 8.0);
         let x = (CANVAS_W - w) / 2.0;
-        let label = sysfont::truncate_to_width(hint, 1.7, w - 22.0);
-        let pill = round_rect(x, 6.0, w, 20.0, 9.0);
-        cv.fill(&pill, (255, 233, 168, 255));
-        cv.stroke(&pill, OUTLINE, 2.0);
-        cv.ui_text(&label, x + 11.0, 9.0, 1.7, TEXT);
+        let label = sysfont::truncate_to_width(hint, 1.5, w - 12.0);
+        // Native companions float over arbitrary desktops, including dark ones.
+        let caption = round_rect(x, 41.0, w, 21.0, 8.0);
+        cv.fill(&caption, (250,247,242,255));
+        cv.stroke(&caption, fade(OUTLINE,0.45), 1.0);
+        cv.ui_text(&label, x + 6.0, 44.0, 1.5, TEXT_DIM);
     }
 }
 
@@ -495,6 +541,122 @@ fn draw_particle(cv: &mut Cv, p: &Particle) {
 
 // ---- clipboard panel --------------------------------------------------------
 
+pub(crate) const EDITOR_FONT: f32 = 1.8;
+
+/// The existing single-line editor viewport, also used by the selection overlay.
+/// A caret override keeps arbitrary Unicode caret positions visible; normal
+/// append-only rendering retains the original trailing-text window.
+pub(crate) struct EditorTextLayout<'a> {
+    pub viewport: pl::Rect,
+    pub text_x: f32,
+    pub text_y: f32,
+    pub visible: &'a str,
+    pub start: usize,
+    pub end: usize,
+    pub source_label: Option<String>,
+    pub source_width: f32,
+}
+impl EditorTextLayout<'_> {
+    pub fn x_at(&self, index: usize) -> f32 {
+        let index = index.clamp(self.start, self.end) - self.start;
+        let byte = self
+            .visible
+            .char_indices()
+            .nth(index)
+            .map_or(self.visible.len(), |(byte, _)| byte);
+        self.text_x + sysfont::measure(&self.visible[..byte], EDITOR_FONT)
+    }
+}
+pub(crate) fn editor_text_layout(panel: &Panel, caret: Option<usize>) -> EditorTextLayout<'_> {
+    let l = panel.active_layout();
+    let source_label = panel
+        .source
+        .as_ref()
+        .filter(|_| panel.tag_edit.is_none())
+        .map(|source| sysfont::truncate_to_width(source, 1.4, 90.0));
+    let source_width = source_label
+        .as_ref()
+        .map_or(0.0, |label| sysfont::measure(label, 1.4) + 18.0);
+    let text_x = l.search_x
+        + 23.0
+        + if source_label.is_some() {
+            source_width + 4.0
+        } else {
+            0.0
+        };
+    let text_y = l.search_y + (l.search_h - 7.0 * EDITOR_FONT) / 2.0;
+    let right = l.search_x + l.search_w - 8.0;
+    let viewport = pl::Rect {
+        x: text_x - 3.0,
+        y: l.search_y + 2.0,
+        w: (right - text_x + 3.0).max(0.0),
+        h: (l.search_h - 4.0).max(0.0),
+    };
+    let query = panel
+        .tag_edit
+        .as_ref()
+        .map_or(panel.query.as_str(), |(_, draft)| draft.as_str());
+    let mut layout = single_line_text_layout(query, viewport, text_x, text_y, caret);
+    layout.source_label = source_label;
+    layout.source_width = source_width;
+    layout
+}
+
+pub(crate) fn single_line_text_layout(
+    query: &str,
+    viewport: pl::Rect,
+    text_x: f32,
+    text_y: f32,
+    caret: Option<usize>,
+) -> EditorTextLayout<'_> {
+    let right = viewport.x + viewport.w;
+    // UI entry points already cap searches at 60 and drafts at 256 scalars.
+    // Keep geometry bounded even when offline callers construct larger drafts.
+    let bounded = query
+        .char_indices()
+        .nth(256)
+        .map_or(query.len(), |(byte, _)| byte);
+    let query = &query[..bounded];
+    let len = query.chars().count();
+    let caret = caret.unwrap_or(len).min(len);
+    let caret_byte = query
+        .char_indices()
+        .nth(caret)
+        .map_or(query.len(), |(byte, _)| byte);
+    let available = (right - text_x - 6.0).max(0.0);
+    let mut start = 0;
+    let mut start_byte = 0;
+    let mut width = sysfont::measure(&query[..caret_byte], EDITOR_FONT);
+    while start < caret && width > available {
+        let next = start_byte + query[start_byte..].chars().next().unwrap().len_utf8();
+        width = (width - sysfont::measure(&query[start_byte..next], EDITOR_FONT)).max(0.0);
+        start_byte = next;
+        start += 1;
+    }
+    let mut end = caret;
+    let mut end_byte = caret_byte;
+    for c in query[caret_byte..].chars() {
+        let next = end_byte + c.len_utf8();
+        let advance = sysfont::measure(&query[end_byte..next], EDITOR_FONT);
+        if width + advance > available {
+            break;
+        }
+        width += advance;
+        end += 1;
+        end_byte = next;
+    }
+    EditorTextLayout {
+        viewport,
+        text_x,
+        text_y,
+        visible: &query[start_byte..end_byte],
+        start,
+        end,
+        source_label: None,
+        source_width: 0.0,
+    }
+}
+
 /// Everything the panel needs to draw one frame.
 pub struct PanelView<'a> {
     pub panel: &'a Panel,
@@ -522,7 +684,8 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     let lt = v.panel.active_layout();
 
     let card = round_rect(lt.card_x, lt.card_y, lt.card_w, lt.card_h, 12.0);
-    cv.fill(&card, (255, 255, 255, 247));
+    // Reading surfaces stay opaque over busy desktops; the cat remains transparent.
+    cv.fill(&card, (250, 248, 244, 255));
     cv.stroke(&card, OUTLINE, 2.5);
 
     if let Some(view) = &v.panel.ai_view {
@@ -683,22 +846,22 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     let scy = sy + sh / 2.0;
     cv.stroke(&oval(sx + 10.0, scy - 1.5, 3.6, 3.6), TEXT_DIM, 1.8);
     cv.line(&[(sx + 13.2, scy + 1.5), (sx + 16.2, scy + 4.5)], TEXT_DIM, 1.8);
-    let mut qx = sx + 23.0;
+    let editor_layout=editor_text_layout(v.panel,None);
+    let qx = sx + 23.0;
     // active source filter: a chip inside the search box; query starts after
     if let Some(src) = v.panel.source.as_ref().filter(|_| v.panel.tag_edit.is_none()) {
         let dot = source_color(src);
-        let label = sysfont::truncate_to_width(src, 1.4, 90.0);
-        let cw = sysfont::measure(&label, 1.4) + 18.0;
+        let label = editor_layout.source_label.as_deref().unwrap_or("");
+        let cw = editor_layout.source_width;
         let chip = round_rect(qx - 2.0, sy + 3.0, cw, sh - 6.0, 7.0);
         cv.fill(&chip, (208, 228, 248, 255));
         cv.stroke(&chip, fade(OUTLINE, 0.45), 1.2);
         cv.fill(&oval(qx + 4.5, scy, 2.6, 2.6), (dot.0, dot.1, dot.2, 255));
-        cv.ui_text(&label, qx + 10.0, sy + 5.0, 1.4, TEXT);
-        qx += cw + 4.0;
+        cv.ui_text(label, qx + 10.0, sy + 5.0, 1.4, TEXT);
     }
-    let qmax = sx + sw - 8.0 - qx;
-    let qpx = 1.8;
-    let qy = sy + (sh - 7.0 * qpx) / 2.0;
+    let qx=editor_layout.text_x;
+    let qpx = EDITOR_FONT;
+    let qy = editor_layout.text_y;
     let query = v.panel.tag_edit.as_ref().map_or(v.panel.query.as_str(), |(_, draft)| draft.as_str());
     if query.is_empty() {
         cv.ui_text(t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditHint } else { Msg::SearchHint }), qx, qy, qpx, TEXT_DIM);
@@ -706,16 +869,7 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
             cv.fill(&round_rect(qx - 3.0, sy + 3.0, 1.6, sh - 6.0, 0.8), fade(TEXT, 0.7));
         }
     } else {
-        // show the tail of long queries
-        let mut q: &str = query;
-        // `!q.is_empty()` guards the terminal case: once q is empty,
-        // measure("") == 0 would still exceed a negative `qmax - 6.0` (a very
-        // narrow search box), spinning the render thread forever.
-        while !q.is_empty() && sysfont::measure(q, qpx) > qmax - 6.0 {
-            let mut it = q.chars();
-            it.next();
-            q = it.as_str();
-        }
+        let q=editor_layout.visible;
         if v.panel.tag_edit.is_some() && v.panel.tag_select_all {
             cv.fill(&round_rect(qx-1.0, sy+2.0, sysfont::measure(q,qpx)+2.0, sh-4.0, 2.0), (176,207,246,255));
         }
@@ -730,19 +884,26 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     let visible = v.panel.visible(v.store);
     let total = visible.len();
     if total == 0 {
-        let msg = if v.store.is_empty() {
-            t(lang, Msg::PanelEmpty)
+        let (title, help) = if v.store.is_empty() && !v.capture {
+            (Msg::PausedEmpty, Msg::PausedHelp)
+        } else if v.store.is_empty() {
+            (Msg::PanelEmpty, Msg::EmptyHelp)
         } else {
-            t(lang, Msg::PanelNoMatch)
+            (Msg::PanelNoMatch, Msg::NoMatchHelp)
         };
+        let msg = t(lang, title);
         let w = sysfont::measure(msg, 1.8);
         cv.ui_text(
             msg,
             lt.card_x + (lt.card_w - w) / 2.0,
-            lt.rows_y + lt.row_h * lt.rows as f32 / 2.0 - 8.0,
+            lt.rows_y + lt.row_h * lt.rows as f32 / 2.0 - 18.0,
             1.8,
             TEXT_DIM,
         );
+        let help = sysfont::truncate_to_width(t(lang, help), 1.55, lt.row_w-8.0);
+        let width = sysfont::measure(&help, 1.55);
+        cv.ui_text(&help, lt.card_x+(lt.card_w-width)/2.0,
+            lt.rows_y + lt.row_h*lt.rows as f32/2.0 + 6.0, 1.55, TEXT_DIM);
     }
     let hover = v
         .panel
@@ -760,6 +921,7 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     // a row's pin ★ under the cursor: drawn as a tooltip after the loop (on top)
     let mut pin_tip: Option<(f32, f32, bool)> = None;
     let mut tags_tip: Option<(f32, f32)> = None;
+    let mut source_tip: Option<(f32, f32, bool)> = None;
     for i in 0..lt.rows {
         let idx = v.panel.scroll + i;
         let Some(clip) = visible.get(idx) else { break };
@@ -822,7 +984,7 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
             tx += iw + 6.0;
         }
         let cluster = if expanded {
-            3.0 * pl::ACT_ZONE
+            v.panel.row_action_width(clip)
         } else {
             pl::OVF_ZONE + pl::PIN_ZONE + if quick { 16.0 } else { 0.0 }
         };
@@ -835,7 +997,16 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
                 image.height
             )
         });
-        let flat = image_label.as_deref().unwrap_or_else(|| clip.flattened());
+        let flat = clip.ocr_text.as_deref().map(|s| {
+            // Bound per-frame shaping of potentially long OCR output.
+            &s[..s.char_indices().nth(160).map_or(s.len(), |(end, _)| end)]
+        }).or(image_label.as_deref()).unwrap_or_else(|| clip.flattened());
+        #[cfg(all(windows, not(feature = "portable")))]
+        let flat = match v.panel.ocr_status {
+            Some((id, generation, msg)) if id == clip.id && generation == clip.image_generation && msg != i18n::ImageTextMessage::Ready =>
+                i18n::image_text_message(lang, msg),
+            _ => flat,
+        };
         let (line1, line2) = if thumb {
             sysfont::wrap_two(flat, BODY_PX, tmax)
         } else {
@@ -877,6 +1048,12 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
             let paste_cx = right - pl::ACT_ZONE - pl::ACT_ZONE / 2.0;
             let hot = |cx: f32| hx.is_some_and(|x| (x - cx).abs() <= pl::ACT_ZONE / 2.0);
             let tags_cx = right - 2.5 * pl::ACT_ZONE;
+            if let Some(source) = clip.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                let cx = right - 3.5 * pl::ACT_ZONE;
+                let enabled = v.panel.source_capture_enabled(source);
+                draw_row_btn(&mut cv, cx, mid, RowBtn::Capture(enabled), hot(cx));
+                if hot(cx) { source_tip = Some((cx, mid, !enabled)); }
+            }
             draw_row_btn(&mut cv, tags_cx, mid, RowBtn::Tags, hot(tags_cx));
             if hot(tags_cx) { tags_tip = Some((tags_cx,mid)); }
             if clip.image.is_none() {
@@ -945,8 +1122,25 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
         1.0,
     );
     let count = i18n::clip_count(lang, v.store.len(), v.store.pinned_count());
-    cv.ui_text(&count, lt.card_x + 10.0, lt.footer_y + 3.0, 1.4, TEXT_DIM);
-    let keys = sysfont::truncate_to_width(t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditKeys } else { Msg::FooterKeys }), 1.25, lt.row_w);
+    let apps = v.panel.app_manager_bounds();
+    let undo = v.panel.capture_undo_bounds();
+    let count_right = if v.panel.capture_undo.is_some() { undo.x } else { apps.x };
+    cv.ui_text(&sysfont::truncate_to_width(&count, 1.4, count_right - lt.card_x - 16.0), lt.card_x + 10.0, lt.footer_y + 3.0, 1.4, TEXT_DIM);
+    if v.panel.capture_undo.is_some() {
+        cv.fill(&round_rect(undo.x, undo.y, undo.w, undo.h, 4.0), (229, 239, 251, 255));
+        let label = sysfont::truncate_to_width(i18n::app_manager(lang, i18n::AppManagerText::Undo), 1.3, undo.w - 6.0);
+        cv.ui_text(&label, undo.x + 3.0, undo.y + 2.0, 1.3, TEXT);
+    }
+    cv.fill(&round_rect(apps.x, apps.y, apps.w, apps.h, 4.0), (237, 228, 212, 255));
+    let label = i18n::app_manager(lang, i18n::AppManagerText::Title);
+    let label = sysfont::truncate_to_width(label, 1.3, apps.w - 8.0);
+    cv.ui_text(&label, apps.x + 4.0, apps.y + 2.0, 1.3, TEXT);
+    let keys = t(lang, if v.panel.tag_edit.is_some() { Msg::TagEditKeys } else { Msg::FooterKeys });
+    #[cfg(all(windows, not(feature = "portable")))]
+    let keys = if v.panel.tag_edit.is_none() && visible.get(v.panel.sel).is_some_and(|clip| clip.image.is_some()) {
+        i18n::image_text_message(lang, i18n::ImageTextMessage::Actions)
+    } else { keys };
+    let keys = sysfont::truncate_to_width(keys, 1.25, lt.row_w);
     let kw = sysfont::measure(&keys, 1.25);
     cv.ui_text(
         &keys,
@@ -999,6 +1193,9 @@ pub fn draw_panel_scaled(pm: &mut Pixmap, v: &PanelView, density: f32) {
     if let Some((cx,cy)) = tags_tip {
         draw_tooltip(&mut cv, &lt, cx, cy-22.0, t(lang,Msg::TipTags));
     }
+    if let Some((cx, cy, enabled)) = source_tip {
+        draw_tooltip(&mut cv, &lt, cx, cy - 22.0, i18n::source_capture_action(lang, enabled));
+    }
     if let Some((cx, cy, pinned)) = pin_tip {
         let msg = if pinned { Msg::TipUnpin } else { Msg::TipPin };
         draw_tooltip(&mut cv, &lt, cx, cy - 22.0, t(lang, msg));
@@ -1025,6 +1222,7 @@ fn draw_tooltip(cv: &mut Cv, lt: &pl::Layout, anchor_x: f32, top_y: f32, label: 
 
 /// A revealed per-row action button.
 enum RowBtn {
+    Capture(bool),
     Tags,
     PasteText,
     Delete,
@@ -1054,6 +1252,12 @@ fn draw_row_btn(cv: &mut Cv, cx: f32, cy: f32, kind: RowBtn, hot: bool) {
     let b = pl::BTN;
     let bg = round_rect(cx - b / 2.0, cy - b / 2.0, b, b, 6.0);
     match kind {
+        RowBtn::Capture(enabled) => {
+            fill_chip(cv, &bg, if hot { ChipState::Active } else { ChipState::Neutral });
+            cv.stroke(&round_rect(cx - 5.0, cy - 5.0, 10.0, 10.0, 2.0), TEXT, 1.2);
+            if enabled { cv.line(&[(cx - 3.0, cy), (cx - 0.5, cy + 2.5), (cx + 3.5, cy - 2.5)], TEXT, 1.5); }
+            else { cv.line(&[(cx - 3.0, cy - 3.0), (cx + 3.0, cy + 3.0)], TEXT_DIM, 1.5); }
+        }
         RowBtn::Tags => {
             fill_chip(cv, &bg, if hot { ChipState::Active } else { ChipState::Neutral });
             cv.ui_text("#", cx-4.0, cy-6.0, 1.65, TEXT);

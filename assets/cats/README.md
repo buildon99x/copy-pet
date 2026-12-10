@@ -47,7 +47,7 @@ This preserves all alpha values and every pixel with alpha>0 in the original16
 frames, and appends4 poses. Unused RGB beneath alpha0 canonicalizes during the
 premultiplied PNG roundtrip; visible/premultiplied art is unchanged. The runtime
 accepts20–24 complete frames, bounded below4MiB; gallery previews retain
-only their existing16 reduced frames and decode thumbnails sequentially.
+twenty reduced frames, including the four affection poses, and decode thumbnails sequentially.
 
 The original sheets and available generation prompts now live in the repository's
 [art source archive](../../art/README.md), with checksums and explicit prompt gaps.

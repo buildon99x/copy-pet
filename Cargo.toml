@@ -13,11 +13,12 @@ store = []
 # so the cross-platform path can be exercised on the dev machine. On
 # macOS/Linux the portable backend is always used and these crates are pulled
 # in unconditionally.
-portable = ["dep:winit", "dep:softbuffer", "dep:rdev", "dep:arboard"]
+portable = ["dep:winit", "dep:softbuffer", "dep:rdev", "dep:arboard", "dep:accesskit_winit"]
 
 [dependencies]
 # Core, all platforms
 tiny-skia = "0.11"
+accesskit = "0.25.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # System-font rasterizer for UI text (panel, toast). Pure Rust, no font files
@@ -27,6 +28,7 @@ ab_glyph = "0.2"
 # Portable backend — optional here (enabled by the `portable` feature on
 # Windows); always required on non-Windows via the target table below.
 winit = { version = "0.30", optional = true }
+accesskit_winit = { version = "0.34.2", optional = true }
 softbuffer = { version = "0.4", optional = true }
 # Output-only optional paste simulation. Never use its global input listener.
 rdev = { version = "0.5", optional = true }
@@ -59,6 +61,10 @@ features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Read the X11 clipboard owner's WM_CLASS. Already used by arboard/winit.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["res"] }
+
 # --- macOS native bits -------------------------------------------------------
 # core-graphics: transparent presenter (src/platform/mac_present.rs).
 #   Same crate/version/
@@ -72,6 +78,7 @@ foreign-types = "0.3"
 
 # --- Non-Windows: portable backend is the only backend, always compiled ------
 [target.'cfg(not(windows))'.dependencies]
+accesskit_winit = "0.34.2"
 winit = "0.30"
 softbuffer = "0.4"
 rdev = "0.5"
@@ -92,3 +99,10 @@ opt-level = 3
 lto = true
 strip = true
 codegen-units = 1
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.58"
+features = ["Media_Ocr", "Graphics_Imaging", "Globalization", "Security_Cryptography", "Storage_Streams", "Win32_System_WinRT", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility"]
+
+[target.'cfg(windows)'.dependencies]
+accesskit_windows = "0.35.1"

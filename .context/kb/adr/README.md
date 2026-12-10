@@ -31,3 +31,8 @@ rather than rewrite.
 | [0022](0022-art-source-and-prompt-provenance.md) | Versioned artwork originals, prompt provenance and frozen generation inputs | Accepted |
 | [0023](0023-production-release-promotion.md) | main development and verified published-release promotion to production | Accepted |
 | [0024](0024-selected-illustrated-brand-icon.md) | User-selected illustrated app icon with code-owned native packaging | Accepted |
+| [0025](0025-local-windows-ocr.md) | Explicit local Windows image recognition in a bounded worker | Accepted |
+| [0026](0026-bounded-windows-capture-preparation.md) | Prepare native clipboard images off-thread with FIFO, byte reservations and privacy revocation | Accepted |
+| [0027](0027-action-time-clipboard-cutovers.md) | Publish action-time clipboard cutovers and retain staged output intent across retry | Accepted |
+| [0028](0028-accessibility-adapters.md) | Shared semantics with operating system accessibility adapters | Accepted |
+| [0029](0029-explicit-app-capture-management.md) | Explicit app capture management and on-demand identity discovery | Accepted |

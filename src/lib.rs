@@ -6,9 +6,14 @@
 //! [`render::draw_icon_scaled`] to regenerate the embedded `.ico` asset.
 
 pub mod ai_workbench;
+pub mod app_manager;
+pub mod accessibility;
 pub mod brand_icon;
 pub mod cat;
 pub mod clip_image;
+#[cfg(any(not(windows), feature = "portable"))]
+mod capture_policy;
+mod capture_boundary;
 pub mod clipboard;
 pub mod hotkey;
 pub mod hunter_art;
