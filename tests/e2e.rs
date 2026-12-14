@@ -30,14 +30,131 @@ fn legacy_accessory_is_ignored_without_changing_the_selected_cat() {
     assert!(!serde_json::to_string(&p.st).unwrap().contains("accessory"));
 }
 
+#[test]
+fn retired_paste_queue_is_absent_from_menus_and_legacy_settings() {
+    for lang in ["en", "ko"] {
+        let state: Persist = serde_json::from_value(serde_json::json!({
+            "queue_hotkey": 2,
+            "cat_kind": "birman",
+            "lang": lang,
+            "paste_on_select": true,
+            "panel_autoclose": false
+        })).unwrap();
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert!(serialized.get("queue_hotkey").is_none(), "obsolete queue preference must not be saved again");
+        assert_eq!(state.cat_kind, "birman");
+        assert!(state.paste_on_select);
+        assert!(!state.panel_autoclose);
+        let p = Pet::new(state);
+        let menu = format!("{:?}", p.build_menu(hotkey::DEFAULT, false));
+        assert!(!menu.contains("Queue") && !menu.contains("대기열"), "retired queue must have no menu entry: {menu}");
+    }
+}
+
+#[test]
+fn app_capture_management_is_discoverable_before_any_copy() {
+    for (lang, title) in [(Lang::En, "App copy capture"), (Lang::Ko, "앱별 복사 수집")] {
+        let mut p = pet();
+        p.st.set_lang(lang);
+        assert!(p.clips.is_empty());
+        let menu = format!("{:?}", p.build_menu(hotkey::DEFAULT, false));
+        assert!(menu.contains(title), "app management must be reachable before a first copy: {menu}");
+        assert!(menu.contains("OpenAppManager"), "entry must open the management screen");
+    }
+}
+
+#[test]
+fn app_capture_switch_and_undo_preserve_existing_history() {
+    let mut p = pet();
+    copy(&mut p, "retained synthetic note", Some("SyntheticEditor"));
+    p.set_app_capture("syntheticeditor", false);
+    assert!(p.st.excludes("SyntheticEditor"));
+    copy(&mut p, "excluded synthetic copy", Some("SyntheticEditor"));
+    assert_eq!(p.clips.len(), 1, "exclusion affects new captures, not retained rows");
+    assert!(p.app_capture_undo_available());
+    assert!(p.undo_app_capture());
+    assert!(!p.st.excludes("syntheticeditor"));
+    copy(&mut p, "newly allowed synthetic copy", Some("SyntheticEditor"));
+    assert_eq!(p.clips.len(), 2);
+    assert!(!p.app_capture_undo_available());
+}
+
+#[test]
+fn fitting_the_app_manager_never_persists_its_temporary_geometry() {
+    let mut p = pet();
+    p.toggle_panel();
+    p.shift_panel(25.0, 35.0);
+    let original = (p.panel.w, p.panel.h, p.panel.off);
+    let persisted = (p.st.panel_w, p.st.panel_h, p.st.panel_off_x, p.st.panel_off_y);
+    p.open_app_manager();
+    p.dirty = false; // Simulate a completed autosave before monitor fitting.
+    p.shift_panel(-120.0, 80.0);
+    assert_ne!(p.panel.off, original.2, "the modal must still fit on screen");
+    assert_eq!((p.st.panel_w, p.st.panel_h, p.st.panel_off_x, p.st.panel_off_y), persisted,
+        "quitting or autosaving while settings are open must retain normal geometry");
+    assert!(!p.dirty, "a modal fit must not schedule a settings write");
+    assert!(p.drag_pet(30.0, -20.0));
+    assert_eq!((p.st.panel_w, p.st.panel_h, p.st.panel_off_x, p.st.panel_off_y), persisted,
+        "dragging the cat must not persist temporary modal offsets");
+    assert!(!p.dirty);
+    p.panel_nav(NavKey::Esc);
+    assert_eq!((p.panel.w, p.panel.h, p.panel.off), original);
+    assert!(p.panel_open());
+}
+
+#[test]
+fn quitting_the_app_manager_saves_the_cat_anchor_instead_of_the_expanded_window() {
+    const CHILD: &str = "CLIPCAT_TEST_ANCHOR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = std::env::temp_dir().join(format!("clipcat-anchor-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&directory).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "quitting_the_app_manager_saves_the_cat_anchor_instead_of_the_expanded_window"])
+            .env("CLIPCAT_CONFIG_DIR", &directory).env(CHILD, "1").status().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(result.success());
+        return;
+    }
+    let mut p = pet();
+    p.open_app_manager();
+    p.shift_panel(-120.0, 80.0);
+    let (cat_x, cat_y) = p.cat_point(0.0, 0.0);
+    let anchor = (-cat_x * p.scale(), -cat_y * p.scale());
+    assert!(anchor.0 > 0.0 || anchor.1 > 0.0);
+    p.save_pos(200, 300);
+    assert_eq!((p.st.pos_x, p.st.pos_y),
+        (200 + anchor.0.round() as i32, 300 + anchor.1.round() as i32));
+    p.save_pos_at_density(200, 300, clipcat::viewport::Density::new(2.0));
+    assert_eq!((p.st.pos_x, p.st.pos_y),
+        (200 + anchor.0.round() as i32 * 2, 300 + anchor.1.round() as i32 * 2));
+}
+
+#[test]
+fn companion_icons_are_local_hover_or_explicit_keyboard_controls() {
+    let mut p = pet();
+    p.st.onboarded = true;
+    p.clear_cursor();
+    assert!(!p.companion_controls_visible(), "idle companion has no permanent controls");
+    p.set_cursor(120.0, 140.0);
+    assert!(p.companion_controls_visible());
+    p.clear_cursor();
+    assert!(!p.companion_controls_visible());
+    p.set_companion_keyboard_controls(true);
+    assert!(p.companion_controls_visible(), "keyboard and assistive focus retain access");
+    p.set_companion_keyboard_controls(false);
+    assert!(!p.companion_controls_visible());
+    assert!(p.clips.is_empty(), "hover and control focus never create copy feedback");
+}
+
 /// First menu item (recursing into submenus) carrying `action`.
 fn menu_find(entries: &[MenuEntry], action: MenuAction) -> Option<&MenuItem> {
     for e in entries {
         if let MenuEntry::Item(it) = e {
-            if it.action == Some(action) {
+            if it.action.as_ref() == Some(&action) {
                 return Some(it);
             }
-            if let Some(found) = menu_find(&it.submenu, action) {
+            if let Some(found) = menu_find(&it.submenu, action.clone()) {
                 return Some(found);
             }
         }
@@ -993,13 +1110,47 @@ fn clipboard_footer_keeps_history_and_saved_project_intact() {
         copy(&mut p, "clipboard stays available", None);
         p.toggle_panel();
         let lt = p.panel.active_layout();
-        // The former workbench entry occupied the right side of this footer.
+        // The footer now opens app capture settings, while retaining history
+        // and the independent saved workbench project.
+        let apps = p.panel.app_manager_bounds();
         for x in (lt.row_x as i32..(lt.row_x + lt.row_w) as i32).step_by(8) {
             assert!(p.panel_click(x as f32, lt.footer_y + 5.0).is_none());
             assert!(!p.workbench.open);
             assert!(p.panel_open());
+            let opens_apps = (x as f32) >= apps.x && (x as f32) < apps.x + apps.w;
+            assert_eq!(p.app_manager_open(), opens_apps);
+            if opens_apps {
+                p.panel_nav(NavKey::Esc);
+                assert!(!p.app_manager_open());
+                assert!(p.panel_open());
+            }
         }
         assert_eq!(p.workbench.project().request, "saved project draft");
         assert_eq!(p.panel_nav(NavKey::Enter).unwrap().text, "clipboard stays available");
     }
+}
+
+#[test]
+fn privacy_expiration_on_load_persists_in_the_selected_profile() {
+    const CHILD: &str = "CLIPCAT_TEST_PROFILE_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(dir);
+        assert_eq!(clipcat::state::config_dir(), Some(path));
+        let p = Pet::new(Persist::load());
+        assert_eq!(p.clips.len(), 1);
+        assert!(p.clips.get(2).unwrap().pinned);
+        assert_eq!(ClipStore::load().len(), 1);
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("clipcat-expiration-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("state.json"), r#"{"retention_days":1}"#).unwrap();
+    std::fs::write(dir.join("clips.json"), r#"{"clips":[
+        {"id":1,"text":"old","source":null,"pinned":false,"ts":1},
+        {"id":2,"text":"pinned","source":null,"pinned":true,"ts":1}]}"#).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "privacy_expiration_on_load_persists_in_the_selected_profile"])
+        .env("CLIPCAT_CONFIG_DIR", &dir).env(CHILD, &dir).status().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.success());
 }

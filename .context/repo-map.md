@@ -10,9 +10,13 @@ src/
   main.rs              thin entry → clipcat::platform::run()
   brand_icon.rs        selected C icon foreground composition; embedded 256px derivative
   lib.rs               module wiring
+  accessibility.rs     bounded visible semantics, stable identities, Unicode editing and local actions
   pet.rs               Pet: platform-agnostic simulation, fish animation,
                        clip/panel orchestration + scene building
   ai_workbench.rs      legacy local project/draft compatibility; no app UI entry points
+  capture_policy.rs    portable source permissions shared by the watcher and UI delivery queue
+  app_manager.rs       app capture management, running-app picker and bounded local Undo
+  capture_boundary.rs  action-time generation/epoch cutovers supplied by backend callbacks
   clipboard.rs         ClipStore: text/image history, tags + clips.json persistence
   clip_image.rs        bounded PNG storage, Windows DIB conversion and thumbnails
   panel.rs             clipboard panel UI state, dynamic Layout geometry
@@ -36,6 +40,7 @@ src/
                        it. Native menus (macOS NSMenu) just render it — so the
                        whole menu is unit/e2e testable without a GUI.
   platform/
+    app_catalog.rs     on-demand bounded background running-app identity snapshots
     mod.rs             selects exactly one backend by cfg
     windows.rs         native Win32 layered window + RegisterHotKey + clipboard
                        listener + global panel hotkey (default Win+Shift+V,
@@ -70,6 +75,7 @@ src/
 examples/preview.rs    renders representative frames to PNGs (headless review)
 examples/font_diagnostics.rs  selected font face/weight/coverage inventory and samples
 examples/review_at_density.rs  actual renderer 1x/2x clipboard/gallery previews
+examples/gallery_headless_bench.rs  isolated release gallery construction/render cost breakdown
 examples/prepare_cat_atlas.rs  offline measured sprite extraction and foot alignment
 tests/e2e.rs           end-to-end core flows through the public Pet API
 tests/release_script.rs  e2e of scripts/release.sh in a scratch git repo (unix)
@@ -78,6 +84,8 @@ scripts/release.sh     the release path: gates, bump, CHANGELOG rotation, tag,
                        atomic main/tag push (scripts/release.cmd = Windows wrapper)
 scripts/production.py  published-release validation, production promotion and audit
 tests/test_production.py  real Git remote promotion/recovery regression tests
+scripts/ci_windows_ocr.ps1  select and verify installed English/Korean OCR on ephemeral hosted Windows CI
+scripts/validate_linux_workflows.py  isolated CI Xvfb clipboard capture and native-panel smoke
 docs/releasing.md     main/production contract and failed-release recovery
 CHANGELOG.md           user-facing changes only — see policy in its header
 assets/clipcat.ico     the embedded app icon — generated, not hand-edited
@@ -95,7 +103,7 @@ docs/specs/            product & technical specs
 .claude/skills/release/  project skill that drives scripts/release.sh
 .context/kb/adr/       architecture decision records (why)
 .context/kb/lnr/       lessons & near-misses (what bit us)
-.github/workflows/     CI: builds windows + macos (no Linux build; changelog
-                       lint runs on macos); v tags publish the GitHub release
+.github/workflows/     CI: builds Windows + macOS; PR Linux X11/Xvfb validation; changelog
+                       lint runs on Ubuntu; v tags publish the GitHub release
                        + the binaries the in-app updater downloads
 ```

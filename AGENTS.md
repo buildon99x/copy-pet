@@ -48,6 +48,7 @@ macOS와 Linux는 같은 코어를 사용하는 portable 백엔드로 동작한�
 - 공통 코어는 `src/*.rs`, OS 연동은 `src/platform/`에 둔다. 코어에 OS API를 도입하지 않는다. 기존 날짜·언어 감지와 업데이트의 작은 `cfg` 분기는 유지한다.
 - `src/platform/mod.rs`가 백엔드 하나만 선택한다. Windows 기본은 Win32, macOS·Linux 및 Windows의 `--features portable`은 portable이다.
 - `Pet`이 시뮬레이션·클립보드·패널을 조율하고 렌더링 장면을 만든다. 백엔드는 공개 `Pet` API로 이벤트를 전달하고 창·입력·클립보드를 처리한다.
+- `accessibility.rs`가 보이는 자체 UI의 의미·선택·편집·명령을 정의한다. AccessKit 어댑터는 창을 처음 표시하기 전에 만들고, 다른 스레드의 보조 기술 요청은 제한된 채널로 UI 스레드에 전달한다. 숨김·모달·오래된 노드 요청을 차단하고 고양이 애니메이션만으로 의미 트리를 다시 만들지 않는다.
 - `cat.rs`는 12종의 고정 ID·개별 모션·입 위치를 정의한다. `Pet`이 선택한 한 마리의 `CatArt`를 소유하며 종류별 전역 상세 캐시를 만들지 않는다. 액세서리와 레벨 해금은 사용하지 않는다. 배포 아틀라스 제작·메모리 기준은 ADR-0018 및 ADR-0021을 따른다. 상세20프레임은3,456,000바이트이며 최대24프레임을 지원한다.
 - `ClipPick`은 텍스트, 서식, 붙여넣기 의도, 일반 텍스트 여부를 백엔드에 전달한다. Windows·macOS는 HTML/RTF를 보존하고 Linux는 일반 텍스트로 동작한다. Windows 네이티브는 PNG·DIB 이미지도 캡처하고 다시 복사한다. 검색·미리보기·중복 판정은 일반 텍스트를 기준으로 한다.
 - Windows 네이티브와 macOS의 핫키 패널은 별도 커서 기반 플라이아웃 창이다. 가운데 클릭은 고양이 창의 내장 패널을 사용한다. Linux·Windows portable은 내장 패널을 사용한다.
@@ -84,7 +85,8 @@ cargo run --locked --release --example preview  # /tmp/clipcat-preview에 PNG �
 bash scripts/release.sh verify                 # 변경 이력 형식·버전 검사
 ```
 
-Windows에서는 `cargo clippy --locked --release --features portable`도 실행한다.
+Windows에서는 `cargo clippy --locked --release --features portable`과
+`cargo test --locked --release --features portable`도 실행한다.
 잠금 파일 변경이 작업 범위에 포함되지 않으면 `--locked`를 유지한다.
 아이콘 아트를 변경했을 때만 `cargo run --locked --bin gen_icon`으로 아이콘을 재생성한다.
 성능 측정은 반드시 릴리스 빌드로 한다.
@@ -96,7 +98,7 @@ Windows에서는 `cargo clippy --locked --release --features portable`도 실행
 - UI·렌더링 변경은 preview를 생성하고 실제 PNG를 확인한다. 고양이·생선·아이콘·한글과 영어 패널·글꼴 표시를 확인한다.
 - 런타임 변경은 가능한 OS에서 앱을 직접 실행한다. Linux 헤드리스 환경은 Xvfb로 창과 합성 클립보드 문구의 수집·표시·저장을 확인할 수 있다.
 - 클립 선택·붙여넣기·패널 설정 변경은 Windows에서 핫키 플라이아웃과 가운데 클릭 패널을 각각 확인한다. 설정이 Windows 트레이에서도 도달 가능한지 확인하고, 서식 유지·일반 텍스트 붙여넣기·포커스 복원·자기 복사 억제를 검증한다. 관련 함정은 LNR-0006~0008을 참고한다.
-- CI는 Windows·macOS 빌드와 테스트를 수행하며 Linux 빌드 작업은 없다. Linux 관련 변경은 로컬 Linux 검증이 필요하다. 교차 타깃 `cargo check`는 해당 타깃 설치 후 사용할 수 있지만 실제 OS 실행 검증을 대신하지 않는다.
+- CI는 Windows·macOS 빌드와 테스트를 수행한다. 소스가 바뀐 PR과 수동 실행에서는 Linux X11 빌드·테스트와 Xvfb 실제 앱 검증도 수행한다. Linux 관련 변경은 이 실제 Linux 검증 결과를 확인한다. 교차 타깃 `cargo check`는 해당 타깃 설치 후 사용할 수 있지만 실제 OS 실행 검증을 대신하지 않는다.
 
 ## 코드와 문서 관리
 

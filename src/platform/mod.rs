@@ -13,6 +13,12 @@
 #[cfg(all(windows, not(feature = "portable")))]
 mod windows;
 #[cfg(all(windows, not(feature = "portable")))]
+mod win_accessibility;
+#[cfg(all(windows, not(feature = "portable")))]
+mod win_capture;
+#[cfg(all(windows, not(feature = "portable")))]
+mod win_output;
+#[cfg(all(windows, not(feature = "portable")))]
 pub use windows::run;
 
 #[cfg(any(not(windows), feature = "portable"))]
@@ -57,3 +63,21 @@ mod flyout;
 
 #[cfg(target_os = "macos")]
 mod mac_paste;
+
+#[cfg(windows)]
+mod win_privacy;
+#[cfg(all(windows, not(feature = "portable")))]
+mod win_focus;
+
+#[cfg(target_os = "linux")]
+mod linux_clipboard;
+
+#[cfg(all(windows, not(feature = "portable")))]
+mod win_ocr;
+#[cfg(all(windows, not(feature = "portable")))]
+pub use win_ocr::worker as ocr_worker;
+
+#[cfg(all(windows, not(feature = "portable")))]
+mod win_ocr_preview;
+
+mod app_catalog;

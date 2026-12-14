@@ -4,6 +4,7 @@
 //! macOS presents transparent CALayers; Linux/Windows portable use softbuffer.
 //! Middle click and local C open history even if global registration fails.
 
+use crate::capture_policy::SourceEpoch;
 use crate::clipboard::RichFormats;
 use crate::hotkey::Hotkey;
 use super::registered_hotkey::{HotkeyEvent, RegisteredHotkey};
@@ -11,19 +12,32 @@ use crate::hotkey::Registration;
 use crate::panel::{self, fit_delta, NavKey, Rect};
 use crate::pet::{ClipPick, Pet};
 use crate::viewport::Density;
+use crate::accessibility::{Command as AccessibilityCommand, Model as AccessibilityModel, Surface as AccessibilitySurface};
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
 
 /// A clipboard observation handed from the watcher thread to the main loop:
 /// the plain text plus any rich formats the platform could read (macOS only;
 /// Linux/arboard is text-only, so `formats` is always `None` there).
 struct ClipCapture {
+    capture_epoch: u64,
+    policy: SourceEpoch,
+    source: Option<String>,
     text: String,
     formats: Option<RichFormats>,
 }
+impl ClipCapture {
+    fn deliver(self, pet: &mut Pet) {
+        if self.capture_epoch == pet.capture_epoch.load(Ordering::Acquire) && self.policy.allows(self.source.as_deref()) {
+            pet.on_copy_rich(self.text, self.source, None, self.formats);
+        }
+    }
+}
+
 use crate::state::{Persist};
 #[cfg(not(target_os = "macos"))]
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,13 +62,208 @@ const TICK: Duration = Duration::from_millis(33);
 /// Clipboard poll cadence (arboard has no change notifications).
 const CLIP_POLL: Duration = Duration::from_millis(400);
 
+struct AccessibilityActivation {
+    active: Arc<std::sync::atomic::AtomicBool>,
+    needs_full: Arc<std::sync::atomic::AtomicBool>,
+}
+impl ActivationHandler for AccessibilityActivation {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.active.store(true, Ordering::Release);
+        self.needs_full.store(true, Ordering::Release);
+        // The normal 33ms UI tick publishes a current complete tree. Never
+        // supply a stale creation-time tree from an accessibility callback.
+        None
+    }
+}
+struct AccessibilityActions(std::sync::mpsc::SyncSender<ActionRequest>);
+impl ActionHandler for AccessibilityActions {
+    fn do_action(&mut self, request: ActionRequest) {
+        if let Some(request) = crate::accessibility::bound_action_request(request) {
+            let _ = self.0.try_send(request);
+        }
+    }
+}
+struct AccessibilityDeactivation(Arc<std::sync::atomic::AtomicBool>);
+impl DeactivationHandler for AccessibilityDeactivation {
+    fn deactivate_accessibility(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+/// Own-window adapter only: assistive callbacks return requests to the UI
+/// thread, where the shared model validates them against the visible surface.
+struct AccessibilityBridge {
+    adapter: accesskit_winit::Adapter,
+    model: AccessibilityModel,
+    surface: AccessibilitySurface,
+    active: Arc<std::sync::atomic::AtomicBool>,
+    needs_full: Arc<std::sync::atomic::AtomicBool>,
+    requests: Receiver<ActionRequest>,
+}
+impl AccessibilityBridge {
+    fn new(event_loop: &ActiveEventLoop, window: &Window, surface: AccessibilitySurface) -> Self {
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let needs_full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, requests) = std::sync::mpsc::sync_channel(32);
+        let adapter = accesskit_winit::Adapter::with_direct_handlers(
+            event_loop,
+            window,
+            AccessibilityActivation {
+                active: active.clone(),
+                needs_full: needs_full.clone(),
+            },
+            AccessibilityActions(tx),
+            AccessibilityDeactivation(active.clone()),
+        );
+        Self {
+            adapter,
+            model: AccessibilityModel::new(),
+            surface,
+            active,
+            needs_full,
+            requests,
+        }
+    }
+    fn update(&mut self, pet: &Pet) {
+        self.model.sync_focus(pet,self.surface);
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if self.needs_full.swap(false, Ordering::AcqRel) {
+            self.model.invalidate();
+        }
+        if let Some(update) = self.model.update_if_changed(pet, self.surface) {
+            self.adapter.update_if_active(|| update);
+        }
+    }
+    fn command(&mut self, pet: &Pet) -> Option<Option<AccessibilityCommand>> {
+        // Distinguish an invalid request from an empty queue so the caller can
+        // drain exactly one bounded batch, including rejected stale requests.
+        let request = self.requests.try_recv().ok()?;
+        Some(self.model.action(pet, self.surface, &request))
+    }
+    fn key(
+        &mut self,
+        pet: &Pet,
+        event: &winit::event::KeyEvent,
+        mods: ModifiersState,
+    ) -> (bool, Option<AccessibilityCommand>) {
+        self.model.sync_focus(pet,self.surface);
+        let PhysicalKey::Code(key) = event.physical_key else {
+            return (false, None);
+        };
+        let ctrl = mods.control_key() || mods.super_key();
+        if key == KeyCode::F6 && ctrl && !mods.alt_key() && !mods.shift_key() && !event.repeat {
+            return (true, self.model.move_focus(pet, self.surface, false));
+        }
+        if key==KeyCode::KeyA&&ctrl {
+            // Ordinary tag editing already owns select-all highlighting and
+            // replacement in Panel; keep that established input path.
+            if !self.model.has_focus()&&pet.panel.tag_edit.is_some(){return(false,None);}
+            return(self.model.select_all(pet,self.surface),None);
+        }
+        let editor_key = match key {
+            KeyCode::Delete => Some(NavKey::Delete),
+            KeyCode::Backspace => Some(NavKey::Backspace),
+            KeyCode::ArrowLeft => Some(NavKey::Left),
+            KeyCode::ArrowRight => Some(NavKey::Right),
+            KeyCode::ArrowUp => Some(NavKey::Up),
+            KeyCode::ArrowDown => Some(NavKey::Down),
+            KeyCode::PageUp => Some(NavKey::PageUp),
+            KeyCode::PageDown => Some(NavKey::PageDown),
+            KeyCode::Home => Some(NavKey::Home),
+            KeyCode::End => Some(NavKey::End),
+            KeyCode::KeyA if ctrl => Some(NavKey::SelectAll),
+            _ => None,
+        };
+        if let Some(key) = editor_key {
+            let result=self.model.scroll_key(pet,self.surface,key);if result.0{return result;}
+            let result = self
+                .model
+                .editor_key(pet, self.surface, key, mods.shift_key());
+            if result.0 {
+                return result;
+            }
+        }
+        if !self.model.has_focus() {return(false,None);}
+        if event.repeat && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
+            return (true, None);
+        }
+        let command = match key {
+            KeyCode::Tab => self.model.move_focus(pet, self.surface, mods.shift_key()),
+            KeyCode::Escape => {
+                self.model.clear_focus();
+                // The settings modal still owns Back/Close on this press;
+                // leaving semantic navigation must not swallow its Escape.
+                return (!pet.app_manager_open(), None);
+            }
+            KeyCode::KeyA if ctrl => return (self.model.select_all(pet, self.surface), None),
+            KeyCode::Backspace => self.model.backspace(pet, self.surface),
+            KeyCode::Enter | KeyCode::NumpadEnter => self.model.activate(pet, self.surface),
+            KeyCode::Space => self.model.activate(pet, self.surface),
+            _ => return (false, None),
+        };
+        (command.is_some() || key == KeyCode::Tab, command)
+    }
+    fn text(&mut self, pet: &Pet, text: &str) -> (bool, Option<AccessibilityCommand>) {
+        self.model.sync_focus(pet,self.surface);
+        let command=self.model.text_input(pet,self.surface,text);
+        (self.model.has_focus()||command.is_some(),command)
+    }
+    fn draw_focus(&mut self, pet: &Pet, pm: &mut tiny_skia::Pixmap, density: Density) {
+        self.model.draw_editor_selection(pet,self.surface,pm,density.scale());
+        let Some(r) = self.model.focused_bounds(pet, self.surface) else {
+            return;
+        };
+        let Some(rect) = tiny_skia::Rect::from_xywh(
+            r.x0 as f32 + 1.0,
+            r.y0 as f32 + 1.0,
+            (r.width() as f32 - 2.0).max(1.0),
+            (r.height() as f32 - 2.0).max(1.0),
+        ) else {
+            return;
+        };
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(24, 94, 168, 255);
+        pm.stroke_path(
+            &tiny_skia::PathBuilder::from_rect(rect),
+            &paint,
+            &tiny_skia::Stroke {
+                width: 2.0,
+                ..Default::default()
+            },
+            tiny_skia::Transform::from_scale(density.scale(), density.scale()),
+            None,
+        );
+        let logical_w = pm.width() as f32 / density.scale();
+        let logical_h = pm.height() as f32 / density.scale();
+        let hint = crate::sysfont::truncate_to_width(
+            crate::i18n::accessibility(pet.lang(), crate::i18n::AccessibilityText::KeyboardMode),
+            1.15,
+            logical_w - 12.0,
+        );
+        crate::sysfont::draw(
+            pm,
+            &hint,
+            6.0,
+            (logical_h - 11.0).max(0.0),
+            1.15,
+            (24, 74, 124, 255),
+            tiny_skia::Transform::from_scale(density.scale(), density.scale()),
+        );
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
-/// Text we just wrote to the clipboard ourselves; the watcher skips it once.
-type Suppress = Arc<Mutex<Option<String>>>;
+/// Identity of a successful local write: native generation or verified X11 owner.
+#[cfg(not(windows))]
+type Suppress = Arc<Mutex<Option<isize>>>;
+#[cfg(windows)]
+type Suppress = Arc<Mutex<Option<super::win_privacy::ClipboardIdentity>>>;
 
 struct PortableApp {
     pet: Pet,
+    accessibility: Option<AccessibilityBridge>,
     window: Option<Rc<Window>>,
     // Presentation: softbuffer (opaque card) everywhere except macOS, which
     // uses a transparent CALayer presenter instead (ADR-0003 / LNR-0001).
@@ -72,10 +281,9 @@ struct PortableApp {
     // clipboard
     clip_rx: Receiver<ClipCapture>,
     suppress: Suppress,
-    /// Mirror of `st.clip_capture` for the watcher thread: while false the
-    /// clipboard is not even read.
-    capture_flag: Arc<AtomicBool>,
     hotkey: RegisteredHotkey,
+    app_catalog: super::app_catalog::AppCatalogWorker,
+    manager_active: bool,
     hotkey_label: String,
     // interaction
     cursor: PhysicalPosition<f64>,
@@ -104,7 +312,7 @@ struct PortableApp {
     #[cfg(target_os = "macos")]
     last_external_pid: Option<i32>,
     #[cfg(target_os = "macos")]
-    pending_paste: Option<(i32, Instant, Instant)>,
+    pending_paste: Option<(i32, Instant, Instant, isize)>,
 }
 
 /// The flyout panel's dedicated winit window + transparent presenter (macOS).
@@ -112,6 +320,7 @@ struct PortableApp {
 struct Flyout {
     focus_seen: bool,
     focus_pending: bool,
+    accessibility: AccessibilityBridge,
     window: Rc<Window>,
     presenter: Option<super::mac_present::Presenter>,
     pm: tiny_skia::Pixmap,
@@ -167,11 +376,150 @@ fn card_rect(origin_x: f32, origin_y: f32, l: &panel::Layout, density: Density) 
 }
 
 impl PortableApp {
+    fn run_accessibility(&mut self, command: AccessibilityCommand, flyout: bool) {
+        if matches!(command, AccessibilityCommand::Focus) && !self.pet.panel_open() { self.pet.set_companion_keyboard_controls(true); }
+        let pick = self.pet.apply_accessibility_command(command);
+        #[cfg(target_os = "macos")]
+        if flyout {
+            self.after_flyout_action(pick);
+        } else if let Some(pick) = pick {
+            self.set_clipboard(pick);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = flyout;
+            if let Some(pick) = pick {
+                self.set_clipboard(pick);
+            }
+        }
+        self.apply_size();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(f) = &self.flyout {
+            f.window.request_redraw();
+        }
+    }
+    fn accessibility_editor_focused(&mut self, flyout: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        let bridge = if flyout {
+            self.flyout.as_mut().map(|f| &mut f.accessibility)
+        } else {
+            self.accessibility.as_mut()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let bridge = {
+            let _ = flyout;
+            self.accessibility.as_mut()
+        };
+        bridge.is_some_and(|bridge| bridge.model.editor_focused(&self.pet, bridge.surface))
+    }
+    fn accessibility_key(&mut self, event: &winit::event::KeyEvent, flyout: bool) -> bool {
+        if !event.repeat && event.physical_key == PhysicalKey::Code(KeyCode::F6)
+            && (self.mods.control_key() || self.mods.super_key()) && !self.mods.alt_key() && !self.pet.panel_open() {
+            self.pet.set_companion_keyboard_controls(true);
+        }
+        if event.physical_key == PhysicalKey::Code(KeyCode::Escape) { self.pet.set_companion_keyboard_controls(false); }
+        #[cfg(target_os = "macos")]
+        let bridge = if flyout {
+            self.flyout.as_mut().map(|f| &mut f.accessibility)
+        } else {
+            self.accessibility.as_mut()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let bridge = self.accessibility.as_mut();
+        let Some(bridge) = bridge else {
+            return false;
+        };
+        let (handled, command) = bridge.key(&self.pet, event, self.mods);
+        if let Some(command) = command {
+            self.run_accessibility(command, flyout);
+        } else if handled {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        handled
+    }
+    fn accessibility_text(&mut self, text: &str, flyout: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        let bridge = if flyout {
+            self.flyout.as_mut().map(|f| &mut f.accessibility)
+        } else {
+            self.accessibility.as_mut()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let bridge = self.accessibility.as_mut();
+        let Some(bridge) = bridge else {
+            return false;
+        };
+        let (handled, command) = bridge.text(&self.pet, text);
+        if let Some(command) = command {
+            self.run_accessibility(command, flyout);
+        }
+        handled
+    }
+    fn update_accessibility(&mut self) {
+        // Drain bounded queues on the UI thread, keeping clipboard output on
+        // the same reviewed path as mouse and keyboard history selections.
+        for _ in 0..32 {
+            let command = self
+                .accessibility
+                .as_mut()
+                .and_then(|a| a.command(&self.pet));
+            let Some(command) = command else {
+                break;
+            };
+            let Some(command) = command else {continue;};
+            if matches!(
+                command,
+                AccessibilityCommand::Focus
+                    | AccessibilityCommand::SelectClip(_)
+                    | AccessibilityCommand::BeginSearch
+                    | AccessibilityCommand::BeginTags(_)
+            ) {
+                if let Some(window) = &self.window {
+                    window.focus_window();
+                }
+            }
+            self.run_accessibility(command, false);
+        }
+        #[cfg(target_os = "macos")]
+        for _ in 0..32 {
+            let command = self
+                .flyout
+                .as_mut()
+                .and_then(|f| f.accessibility.command(&self.pet));
+            let Some(command) = command else {
+                break;
+            };
+            let Some(command) = command else {continue;};
+            if matches!(
+                command,
+                AccessibilityCommand::Focus
+                    | AccessibilityCommand::SelectClip(_)
+                    | AccessibilityCommand::BeginSearch
+                    | AccessibilityCommand::BeginTags(_)
+            ) {
+                if let Some(f) = &self.flyout {
+                    f.window.focus_window();
+                }
+            }
+            self.run_accessibility(command, true);
+        }
+        if let Some(a) = self.accessibility.as_mut() {
+            a.update(&self.pet);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(f) = self.flyout.as_mut() {
+            f.accessibility.update(&self.pet);
+        }
+    }
     fn new(
         pet: Pet,
         clip_rx: Receiver<ClipCapture>,
         suppress: Suppress,
-        capture_flag: Arc<AtomicBool>,
         hotkey: RegisteredHotkey,
         hotkey_label: String,
     ) -> Self {
@@ -179,6 +527,7 @@ impl PortableApp {
         PortableApp {
             pet,
             window: None,
+            accessibility: None,
             #[cfg(not(target_os = "macos"))]
             _context: None,
             #[cfg(not(target_os = "macos"))]
@@ -192,8 +541,9 @@ impl PortableApp {
             last_frame: Instant::now(),
             clip_rx,
             suppress,
-            capture_flag,
             hotkey,
+            app_catalog: super::app_catalog::AppCatalogWorker::new(),
+            manager_active: false,
             hotkey_label,
             cursor: PhysicalPosition::new(0.0, 0.0),
             mouse_down: false,
@@ -217,7 +567,28 @@ impl PortableApp {
     /// Resizes the window/buffers to the wanted size (scale or panel layout
     /// changed), shifted by `Pet::take_window_shift` so the cat stays put
     /// on screen, then repaints.
+    fn sync_app_manager(&mut self) {
+        let open = self.pet.app_manager_open();
+        if open && !self.manager_active {
+            self.manager_active = true;
+            #[cfg(target_os = "macos")]
+            {
+                self.pending_paste = None;
+                self.paste_target = None;
+            }
+            self.pet.show_window();
+            self.apply_window_level();
+            if let Some(window) = self.window.as_ref() { window.focus_window(); }
+            #[cfg(target_os = "macos")]
+            if let Some(flyout) = self.flyout.as_ref() { flyout.window.set_visible(false); }
+        } else if !open {
+            self.manager_active = false;
+            self.app_catalog.cancel_pending();
+        }
+    }
+
     fn apply_size(&mut self) {
+        self.sync_app_manager();
         #[cfg(target_os = "macos")]
         self.reconcile_flyout();
         let Some(window) = self.window.clone() else {
@@ -304,6 +675,7 @@ impl PortableApp {
     #[cfg(target_os = "macos")]
     fn paint(&mut self) {
         self.pet.render_at_density(&mut self.pm, self.density.scale());
+        if let Some(a)=self.accessibility.as_mut(){a.draw_focus(&self.pet,&mut self.pm,self.density);}
         let scale = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0);
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.present(&self.pm, scale);
@@ -313,6 +685,7 @@ impl PortableApp {
     #[cfg(not(target_os = "macos"))]
     fn paint(&mut self) {
         self.pet.render_card(&mut self.pm);
+        if let Some(a)=self.accessibility.as_mut(){a.draw_focus(&self.pet,&mut self.pm,self.density);}
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -342,7 +715,7 @@ impl PortableApp {
     fn save_position(&mut self) {
         if let Some(window) = &self.window {
             if let Ok(pos) = window.outer_position() {
-                self.pet.save_pos(pos.x, pos.y);
+                self.pet.save_pos_at_density(pos.x, pos.y, self.density);
                 return;
             }
         }
@@ -386,24 +759,62 @@ impl PortableApp {
     /// Write the selected clip, suppress our own capture once, then schedule
     /// macOS paste after the original app regains focus on the main run loop.
     fn set_clipboard(&mut self, pick: ClipPick) {
-        if pick.image.is_some() { return; } // Image clipboard is Windows-native only.
-        // suppression is keyed on the text, which is always written, so it stays
-        // valid whether or not we also write the rich formats (ADR-0014).
-        if let Ok(mut guard) = self.suppress.lock() {
-            *guard = Some(pick.text.clone());
-        }
         #[cfg(target_os = "macos")]
+        { self.pending_paste = None; }
+        self.write_and_paste(pick);
+    }
+
+    fn write_and_paste(&mut self, pick: ClipPick) -> bool {
+        #[cfg(any(target_os = "macos", windows))]
+        let written_generation;
+        if pick.image.is_some() {
+            return false;
+        } // Image clipboard is Windows-native only.
         {
-            // macOS: write text plus the original HTML/RTF, unless this is the
-            // "paste as text" action (plain_only) which strips formatting.
-            let formats = if pick.plain_only { None } else { pick.formats.as_ref() };
-            super::mac_clipboard::write(&pick.text, formats);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            // Linux: arboard is text-only — rich formats degrade to plain.
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(pick.text.clone());
+            // Publish the identity before the watcher can accept the write.
+            let mut marker = self.suppress.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(target_os = "macos")]
+            {
+                let formats = if pick.plain_only {
+                    None
+                } else {
+                    pick.formats.as_ref()
+                };
+                let Some((generation, _complete)) = super::mac_clipboard::write(&pick.text, formats)
+                else {
+                    return false;
+                };
+                written_generation = generation;
+                *marker = Some(generation);
+
+            }
+            #[cfg(windows)]
+            {
+                let formats = if pick.plain_only {
+                    None
+                } else {
+                    pick.formats.as_ref()
+                };
+                let Some(generation) = self.window.as_ref()
+                    .and_then(|w| super::win_privacy::write_window_text(w, &pick.text, formats))
+                    .and_then(|write| write.acknowledge(&mut marker, false))
+                else {
+                    return false;
+                };
+                written_generation = generation as isize;
+            }
+            #[cfg(target_os = "linux")]
+            {
+
+                let Ok(mut clipboard) = arboard::Clipboard::new() else {
+                    return false;
+                };
+                if clipboard.set_text(pick.text.clone()).is_err() {
+                    return false;
+                }
+                let probe = super::linux_clipboard::SourceProbe::open();
+                let owner = probe.as_ref().and_then(|p| p.own_selection());
+                *marker = owner.map(|id| id as isize);
             }
         }
         if pick.paste {
@@ -411,9 +822,11 @@ impl PortableApp {
             {
                 if !super::mac_paste::trusted() {
                     use crate::i18n::{t, Msg};
-                    super::mac_dialogs::info(t(self.pet.lang(), Msg::PastePermissionTitle),
-                        t(self.pet.lang(), Msg::PastePermissionBody));
-                    return;
+                    super::mac_dialogs::info(
+                        t(self.pet.lang(), Msg::PastePermissionTitle),
+                        t(self.pet.lang(), Msg::PastePermissionBody),
+                    );
+                    return false;
                 }
                 // The flyout owns its captured target. Embedded panels use
                 // the most recent external app, observed before cat focus.
@@ -421,13 +834,28 @@ impl PortableApp {
                 if let Some(pid) = target {
                     if super::mac_paste::activate(pid) {
                         let now = Instant::now();
-                        self.pending_paste = Some((pid, now + Duration::from_millis(100), now + Duration::from_secs(1)));
+                        self.pending_paste = Some((
+                            pid,
+                            now + Duration::from_millis(100),
+                            now + Duration::from_secs(1),
+                            written_generation,
+                        ));
+                        return true;
                     }
                 }
             }
             #[cfg(not(target_os = "macos"))]
-            paste_synthesize();
+            {
+                #[cfg(windows)]
+                let ready = written_generation == super::win_privacy::generation();
+                #[cfg(windows)]
+                let sent = ready && paste_synthesize();
+                #[cfg(target_os = "linux")]
+                let sent = paste_synthesize();
+                return sent;
+            }
         }
+        !pick.paste
     }
 
     /// Replaces the OS registration and labels only the chord that succeeded.
@@ -526,6 +954,13 @@ impl PortableApp {
             }
             KeyCode::KeyC => self.pet.toggle_panel(),
             KeyCode::KeyK => self.cycle_hotkey(),
+            #[cfg(not(target_os = "macos"))]
+            KeyCode::KeyR => {
+                let days = match self.pet.st.retention_days { 0 => 1, 1 => 7, 7 => 30, _ => 0 };
+                self.pet.apply_menu_action(crate::menu::MenuAction::SetRetention(days));
+            }
+            #[cfg(not(target_os = "macos"))]
+            KeyCode::KeyE => self.pet.open_app_manager(),
             KeyCode::KeyO => self.pet.toggle_panel_autoclose(),
             KeyCode::KeyV => self.pet.toggle_panel_view(),
             KeyCode::KeyU => {
@@ -544,12 +979,15 @@ impl PortableApp {
 
     /// Keyboard input while the panel is open: search + navigation.
     fn panel_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.pet.app_manager_open() && event.repeat
+            && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)) { return; }
+        if self.accessibility_key(event,false){return;}
         // Ctrl on Linux/Windows-portable, Cmd on macOS — accept either
         let ctrl = self.mods.control_key() || self.mods.super_key();
         if self.paste_workbench_editor(event, ctrl) {
             return;
         }
-        if let Some(key) = nav_from_key(event, ctrl) {
+        if let Some(key) = nav_from_key(event, ctrl, self.mods.shift_key(), self.mods.alt_key()) {
             if let Some(pick) = self.pet.panel_nav(key) {
                 self.set_clipboard(pick);
             }
@@ -558,17 +996,19 @@ impl PortableApp {
         self.forward_text_input(event, ctrl);
     }
 
-    /// Clipboard reads are explicit and scoped to the workbench text editor.
+    /// Clipboard reads are explicit and scoped to the visible text editor.
     fn paste_workbench_editor(&mut self, event: &winit::event::KeyEvent, ctrl: bool) -> bool {
+        let flyout=self.pet.flyout_open();
+        let accessible=self.accessibility_editor_focused(flyout);
         if !ctrl
             || event.physical_key != PhysicalKey::Code(KeyCode::KeyV)
-            || !self.pet.workbench_editing()
+            || (!self.pet.panel_editor_accepts_paste()&&!accessible)
         {
             return false;
         }
         if let Ok(mut clipboard) = arboard::Clipboard::new() {
             if let Ok(text) = clipboard.get_text() {
-                self.pet.workbench_paste(&text);
+                if !self.accessibility_text(&text,flyout){self.pet.panel_editor_paste(&text);}
             }
         }
         true
@@ -581,6 +1021,8 @@ impl PortableApp {
             return;
         }
         if let Some(txt) = &event.text {
+            let flyout=self.pet.flyout_open();
+            if self.accessibility_text(txt,flyout){return;}
             for c in txt.chars() {
                 self.pet.panel_char(c);
             }
@@ -605,7 +1047,7 @@ impl PortableApp {
         if let Some(pid) = super::mac_paste::frontmost_pid() {
             if pid != std::process::id() as i32 { self.paste_target = Some(pid); }
         }
-        self.pending_paste = None;
+        { self.pending_paste = None; }
         self.pet.open_flyout();
         let (fw, fh) = self.pet.flyout_size();
         let (fw, fh) = (fw as u32, fh as u32);
@@ -623,9 +1065,11 @@ impl PortableApp {
                 return;
             };
             let win = Rc::new(win);
+            let accessibility=AccessibilityBridge::new(event_loop,&win,AccessibilitySurface::Flyout);
             win.set_ime_allowed(true);
             let presenter = super::mac_present::Presenter::new(&win);
             self.flyout = Some(Flyout {
+                accessibility,
                 focus_seen: false,
                 focus_pending: true,
                 window: win,
@@ -700,6 +1144,7 @@ impl PortableApp {
             return;
         };
         self.pet.render_flyout_at_density(&mut f.pm, f.density.scale());
+        f.accessibility.draw_focus(&self.pet,&mut f.pm,f.density);
         let scale = f.window.scale_factor();
         if let Some(p) = f.presenter.as_mut() {
             p.present(&f.pm, scale);
@@ -819,6 +1264,7 @@ impl PortableApp {
                         .as_ref()
                         .map(|f| f.density.logical((f.cursor.x, f.cursor.y)))
                         .unwrap_or((0.0, 0.0));
+                    if let Some(f)=self.flyout.as_mut(){f.accessibility.model.pointer_focus(&self.pet,AccessibilitySurface::Flyout,cx as f64,cy as f64);}
                     if self.pet.panel_drag_start(cx, cy) {
                         let kind = self.pet.panel_drag_kind();
                         let sc = self.flyout_screen_cursor();
@@ -859,13 +1305,16 @@ impl PortableApp {
                 }
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
+                if self.accessibility_text(&s,true){return;}
                 for c in s.chars() {
                     self.pet.panel_char(c);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Focus-state synchronization describes already-held keys,
+                // rather than a new text or command action in this surface.
+                if event.state == ElementState::Pressed && !is_synthetic {
                     self.flyout_key(&event);
                 }
             }
@@ -876,11 +1325,12 @@ impl PortableApp {
     /// Like [`panel_key`](Self::panel_key), but reconciles the flyout window
     /// (hide on dismiss, paste on pick) after each navigation key.
     fn flyout_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.accessibility_key(event,true){return;}
         let ctrl = self.mods.control_key() || self.mods.super_key();
         if self.paste_workbench_editor(event, ctrl) {
             return;
         }
-        if let Some(key) = nav_from_key(event, ctrl) {
+        if let Some(key) = nav_from_key(event, ctrl, self.mods.shift_key(), self.mods.alt_key()) {
             let pick = self.pet.panel_nav(key);
             self.after_flyout_action(pick);
             return;
@@ -891,6 +1341,7 @@ impl PortableApp {
     /// After a flyout click/key: hide the window if the panel closed (a pick
     /// with auto-close, or Esc), then hand any picked clip to the clipboard.
     fn after_flyout_action(&mut self, pick: Option<ClipPick>) {
+        if self.pet.app_manager_open() { self.sync_app_manager(); self.apply_size(); return; }
         if !self.pet.flyout_open() {
             if let Some(f) = self.flyout.as_ref() {
                 f.window.set_visible(false);
@@ -904,7 +1355,9 @@ impl PortableApp {
 }
 
 impl ApplicationHandler<HotkeyEvent> for PortableApp {
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: HotkeyEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: HotkeyEvent) {
+        self.update_accessibility();
+
         #[cfg(target_os = "macos")]
         self.open_flyout(event_loop);
         #[cfg(not(target_os = "macos"))]
@@ -937,6 +1390,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         let transparent = cfg!(target_os = "macos");
         let attrs = Window::default_attributes()
             .with_title("ClipCat")
+            .with_visible(false)
             .with_inner_size(PhysicalSize::new(w as u32, h as u32))
             .with_position(pos)
             .with_decorations(false)
@@ -955,6 +1409,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         };
         // Korean search input needs the IME (composition arrives as Ime::Commit)
         window.set_ime_allowed(true);
+        self.accessibility=Some(AccessibilityBridge::new(event_loop,&window,AccessibilitySurface::Companion));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -983,6 +1438,17 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let (Some(a),Some(window))=(self.accessibility.as_mut(),self.window.as_ref()) {
+            if window.id()==id {a.adapter.process_event(window,&event);}
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(f)=self.flyout.as_mut(){if f.window.id()==id {f.accessibility.adapter.process_event(&f.window,&event);}}
+        // An assistive selection request may precede a keyboard/IME/pointer
+        // event in this event-loop batch. Apply it before interpreting input,
+        // rather than leaving it pending until about_to_wait.
+        if matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) | WindowEvent::MouseInput { .. }) {
+            self.update_accessibility();
+        }
         // the caret-anchored flyout (macOS) is a second window: route its
         // events to the flyout handler, leaving the cat window's path below.
         #[cfg(target_os = "macos")]
@@ -1020,17 +1486,17 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                     }
                 }
             }
-            WindowEvent::Focused(false) => self.reset_click_state(),
+            WindowEvent::Focused(false) => { self.reset_click_state(); self.pet.set_companion_keyboard_controls(false); },
             WindowEvent::CursorEntered { .. } => self.pet.set_hover(true),
             WindowEvent::CursorLeft { .. } => {
                 self.pet.set_hover(false);
                 self.pet.cancel_cat_press();
-                if self.pet.embedded_panel_open() { self.pet.clear_cursor(); }
+                self.pet.clear_cursor();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
                 let (cx, cy) = self.client_xy();
-                if self.pet.embedded_panel_open() { self.pet.set_cursor(cx, cy); }
+                self.pet.set_cursor(cx, cy);
                 self.pet.cat_motion(cx, cy);
                 if self.panel_dragging || self.cat_drag {
                     // card drag / cat-body drag (mirror images of each other):
@@ -1070,6 +1536,12 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                     ElementState::Pressed => {
                         self.pet.cancel_cat_press();
                         let (cx, cy) = self.client_xy();
+                        if let Some(a)=self.accessibility.as_mut(){a.model.pointer_focus(&self.pet,AccessibilitySurface::Companion,cx as f64,cy as f64);}
+                        if let Some(action) = self.pet.companion_action_at(cx, cy) {
+                            self.pet.apply_menu_action(action);
+                            self.reset_click_state();
+                            return;
+                        }
                         // header strip / resize grip start a card drag (the
                         // grip pokes slightly past the card edge)
                         if self.pet.embedded_panel_open() && self.pet.panel_drag_start(cx, cy) {
@@ -1137,18 +1609,25 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
                 if self.pet.embedded_panel_open() {
+                    if self.accessibility_text(&s,false){return;}
                     for c in s.chars() {
                         self.pet.panel_char(c);
                     }
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Keep platform/AT preprocessing above, but do not interpret
+                // winit's focus-state synchronization as new app input.
+                if event.state == ElementState::Pressed && !is_synthetic {
                     if self.pet.embedded_panel_open() {
                         self.panel_key(&event);
-                    } else if let PhysicalKey::Code(code) = event.physical_key {
-                        self.shortcut(code, event_loop);
+                    } else if !self.accessibility_key(&event, false) {
+                        if let PhysicalKey::Code(code) = event.physical_key {
+                            if let Some(code) = local_command(code, self.mods, event.repeat) {
+                                self.shortcut(code, event_loop);
+                            }
+                        }
                     }
                 }
             }
@@ -1159,6 +1638,10 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_app_manager();
+        if let Some(id) = self.pet.take_app_catalog_request() { self.app_catalog.request(id); }
+        if let Some((id, result)) = self.app_catalog.poll() { self.pet.receive_app_catalog(id, result); }
+        self.update_accessibility();
         #[cfg(target_os = "macos")]
         if !self.pet.flyout_open() && !self.pet.embedded_panel_open() {
             // Only an app identity is queried: no window titles, input or
@@ -1186,7 +1669,7 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
         }
         let now = Instant::now();
         #[cfg(target_os = "macos")]
-        if let Some((pid, due, deadline)) = self.pending_paste {
+        if let Some((pid, due, deadline, _generation)) = self.pending_paste {
             if now >= deadline { self.pending_paste = None; }
             else if now >= due && super::mac_paste::frontmost_pid() == Some(pid) {
                 self.pending_paste = None;
@@ -1200,10 +1683,8 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
                 self.pet.notify_update(&v);
             }
             // copy events observed by the clipboard watcher
-            self.capture_flag
-                .store(self.pet.st.clip_capture, Ordering::Relaxed);
             while let Ok(cap) = self.clip_rx.try_recv() {
-                self.pet.on_copy_rich(cap.text, None, None, cap.formats);
+                cap.deliver(&mut self.pet);
             }
             let redraw = self.pet.advance();
             if self.pet.take_size_changed() {
@@ -1233,10 +1714,39 @@ impl ApplicationHandler<HotkeyEvent> for PortableApp {
     }
 }
 
+fn local_command(code: KeyCode, mods: ModifiersState, repeat: bool) -> Option<KeyCode> {
+    (!repeat && mods.is_empty()).then_some(code)
+}
+
 /// Maps a winit key event (+ Ctrl/Cmd state) to a panel [`NavKey`]. Shared by
 /// the embedded panel ([`PortableApp::panel_key`]) and the flyout window.
-fn nav_from_key(event: &winit::event::KeyEvent, ctrl: bool) -> Option<NavKey> {
-    match event.physical_key {
+fn nav_from_key(event: &winit::event::KeyEvent, ctrl: bool, shift: bool, alt: bool) -> Option<NavKey> {
+    nav_from_key_parts(event.physical_key, &event.logical_key, event.repeat, ctrl, shift, alt)
+}
+
+fn nav_from_key_parts(physical: PhysicalKey, logical: &winit::keyboard::Key, _repeat: bool,
+    ctrl: bool, _shift: bool, _alt: bool) -> Option<NavKey> {
+
+    // Num Lock off (and some accessibility input) reports a physical numpad
+    // position with a logical navigation key. Respect its OS meaning; digits
+    // with Num Lock on must remain text/quick-copy input.
+    if let winit::keyboard::Key::Named(key) = logical {
+        use winit::keyboard::NamedKey;
+        let navigation = match key {
+            NamedKey::ArrowUp => Some(NavKey::Up),
+            NamedKey::ArrowDown => Some(NavKey::Down),
+            NamedKey::ArrowLeft => Some(NavKey::Left),
+            NamedKey::ArrowRight => Some(NavKey::Right),
+            NamedKey::Home => Some(NavKey::Home),
+            NamedKey::End => Some(NavKey::End),
+            NamedKey::PageUp => Some(NavKey::PageUp),
+            NamedKey::PageDown => Some(NavKey::PageDown),
+            NamedKey::Delete => Some(NavKey::Delete),
+            _ => None,
+        };
+        if navigation.is_some() { return navigation; }
+    }
+    match physical {
         PhysicalKey::Code(KeyCode::ArrowUp) => Some(NavKey::Up),
         PhysicalKey::Code(KeyCode::ArrowDown) => Some(NavKey::Down),
         PhysicalKey::Code(KeyCode::PageUp) => Some(NavKey::PageUp),
@@ -1285,10 +1795,12 @@ fn quick_digit(code: KeyCode) -> Option<u8> {
 /// 1); and being a `simulate` call it avoids the macOS TIS *listen* crash path
 /// (LNR-0005).
 #[cfg(not(target_os = "macos"))]
-fn paste_synthesize() {
+fn paste_synthesize() -> bool {
+    let mut ok = true;
     for event in paste_events(cfg!(target_os = "macos")) {
-        let _ = rdev::simulate(&event);
+        ok &= rdev::simulate(&event).is_ok();
     }
+    ok
 }
 
 /// Output-only neutralization prevents still-held panel modifiers from turning
@@ -1307,48 +1819,152 @@ fn paste_events(mac: bool) -> Vec<rdev::EventType> {
     events
 }
 
-/// Spawns the clipboard watcher: polls `arboard` for text changes and sends
-/// new copies down the channel. Skips (once) whatever we set ourselves via
-/// the shared `suppress` marker, ignores whatever was already on the
-/// clipboard at startup, and — while capture is paused — doesn't read the
-/// clipboard at all (resyncing silently on resume so paused-time copies are
-/// never retroactively captured).
-fn spawn_clipboard_watcher(tx: Sender<ClipCapture>, suppress: Suppress, capture: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        let Ok(mut cb) = arboard::Clipboard::new() else {
-            return; // no clipboard (e.g. pure Wayland without XWayland)
+#[cfg(any(not(windows), test))]
+fn consume_self_copy(marker: &mut Option<isize>, observation: Option<isize>) -> bool {
+    if observation.is_none() || *marker != observation { return false; }
+    *marker = None;
+    true
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Default)]
+struct GenerationPoll {
+    handled: Option<isize>,
+    pending: Option<(isize, SourceEpoch)>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl GenerationPoll {
+    fn reset_at(&mut self, cutover: isize) {
+        self.handled = Some(cutover);
+        self.pending = None;
+    }
+    fn poll<T>(
+        &mut self,
+        current: isize,
+        snapshot: SourceEpoch,
+        read: impl FnOnce(&SourceEpoch) -> Result<Option<T>, ()>,
+    ) -> Option<(T, SourceEpoch)> {
+        // A busy clipboard can delay source lookup across a policy change.
+        // Use this generation's original rules through both read and delivery.
+        let snapshot = match self.pending.take() {
+            Some((sequence, original)) if sequence == current => original,
+            _ => snapshot,
         };
-        let mut last: Option<String> = cb.get_text().ok();
-        let mut paused = false;
+        if *self.handled.get_or_insert(current) == current { return None; }
+        match read(&snapshot) {
+            Ok(observation) => {
+                self.handled = Some(current);
+                observation.map(|value| (value, snapshot))
+            }
+            Err(()) => {
+                self.pending = Some((current, snapshot));
+                None
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn stable_text(last: &mut Option<(Option<u32>, String)>, baseline: &mut bool, before: Option<u32>,
+    after: Option<u32>, observed: Option<String>) -> Option<String> {
+    if before != after { return None; }
+    let observed = observed.map(|text| (after, text));
+    let skip = std::mem::take(baseline) || observed == *last;
+    last.clone_from(&observed);
+    let observed = observed.map(|(_, text)| text);
+    if skip { None } else { observed }
+}
+
+/// Resynchronize silently across pauses. Native generation checks avoid reading
+/// a marked payload on later polls or mistaking an old clipboard for a new copy.
+fn spawn_clipboard_watcher(tx: Sender<ClipCapture>, suppress: Suppress, capture: Arc<AtomicU64>,
+    policy: crate::capture_policy::SourcePolicy,
+    boundary: Arc<crate::capture_boundary::CaptureBoundary>) {
+    let mut seen_epoch = capture.load(Ordering::Acquire);
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        use super::mac_clipboard as native;
+        #[cfg(windows)]
+        use super::win_privacy as native;
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut generation = GenerationPoll { handled: boundary.generation(seen_epoch), ..Default::default() };
+        #[cfg(target_os = "linux")]
+        let _ = boundary;
+        #[cfg(target_os = "linux")]
+        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        #[cfg(target_os = "linux")]
+        let mut last = None;
+        #[cfg(target_os = "linux")]
+        let mut previous_read: Option<(Option<u32>, Option<String>, SourceEpoch)> = None;
+        #[cfg(target_os = "linux")]
+        let mut excluded_owner = None;
+        #[cfg(target_os = "linux")]
+        let source_probe = super::linux_clipboard::SourceProbe::open();
+        #[cfg(target_os = "linux")]
+        let mut baseline = true;
         loop {
             std::thread::sleep(CLIP_POLL);
-            if !capture.load(Ordering::Relaxed) {
-                paused = true;
-                continue;
-            }
-            let Ok(text) = cb.get_text() else { continue };
-            if std::mem::take(&mut paused) {
-                last = Some(text); // resume: resync without emitting
-                continue;
-            }
-            if last.as_deref() == Some(text.as_str()) {
-                continue;
-            }
-            last = Some(text.clone());
-            // our own copy-back? consume the marker and skip one event
-            if let Ok(mut guard) = suppress.lock() {
-                if guard.as_deref() == Some(text.as_str()) {
-                    *guard = None;
-                    continue;
+            let epoch = capture.load(Ordering::Acquire);
+            if epoch != seen_epoch {
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let Some(cutover) = boundary.generation(epoch) else { continue; };
+                    generation.reset_at(cutover);
                 }
+                seen_epoch = epoch;
+                #[cfg(target_os = "linux")]
+                { baseline = true; last = None; previous_read = None; excluded_owner = None; }
             }
-            // arboard already told us the text changed; on macOS also grab the
-            // original rich formats for the same content (Linux stays plain).
-            #[cfg(target_os = "macos")]
-            let formats = super::mac_clipboard::read_formats();
-            #[cfg(not(target_os = "macos"))]
-            let formats = None;
-            if tx.send(ClipCapture { text, formats }).is_err() {
+            if !epoch.is_multiple_of(2) { continue; }
+            #[cfg(target_os = "linux")]
+            let snapshot = policy.snapshot();
+            #[cfg(any(windows, target_os = "macos"))]
+            let ((text, source, formats), snapshot) = {
+                let current = native::generation();
+                let snapshot = policy.snapshot_for(current);
+                let Some(copy) = generation.poll(current, snapshot, |snapshot| {
+                    #[cfg(windows)]
+                    { native::observe(current, &suppress, |s| snapshot.allows(s)) }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mut marker = suppress.lock().unwrap_or_else(|e| e.into_inner());
+                        if consume_self_copy(&mut marker, Some(current)) { return Ok(None); }
+                        drop(marker);
+                        Ok(native::observe(current, |s| snapshot.allows(s)))
+                    }
+                }) else { continue };
+                copy
+            };
+            #[cfg(target_os = "linux")]
+            let (text, source, formats) = {
+                let owner = source_probe.as_ref().and_then(|probe| probe.owner());
+                let source = owner.and_then(|id| source_probe.as_ref()?.name(id));
+                if let Some((previous, _, _)) = previous_read.as_ref().filter(|(_, name, p)| !p.allows(name.as_deref())) {
+                    excluded_owner = Some(*previous);
+                    last = None;
+                }
+                if !snapshot.allows(source.as_deref()) {
+                    // Clear the old comparison text, and resync this owner's
+                    // first permitted observation after restoration.
+                    last = None;
+                    previous_read = None;
+                    excluded_owner = Some(owner);
+                    continue;
+                };
+                if excluded_owner.take() == Some(owner) { baseline = true; }
+                previous_read = Some((owner, source.clone(), snapshot.clone()));
+                let observed = cb.get_text().ok();
+                let after = source_probe.as_ref().and_then(|probe| probe.owner());
+                if !snapshot.allows(source.as_deref()) { last = None; excluded_owner = Some(owner); continue; }
+                let Some(text) = stable_text(&mut last, &mut baseline, owner, after, observed)
+                    else { continue };
+                let mut marker = suppress.lock().unwrap_or_else(|e| e.into_inner());
+                if consume_self_copy(&mut marker, owner.map(|id| id as isize)) { continue; }
+                (text, source, None)
+            };
+            if !snapshot.allows(source.as_deref()) { continue; }
+            if tx.send(ClipCapture { text, source, formats, capture_epoch: epoch, policy: snapshot }).is_err() {
                 return;
             }
         }
@@ -1363,8 +1979,6 @@ pub fn run() {
     let (tx, rx) = std::sync::mpsc::channel();
     let suppress: Suppress = Arc::new(Mutex::new(None));
     let st = Persist::load();
-    let capture_flag = Arc::new(AtomicBool::new(st.clip_capture));
-    spawn_clipboard_watcher(tx, suppress.clone(), capture_flag.clone());
 
     // daily GitHub release check (ADR-0009)
     crate::update::set_enabled(st.auto_update);
@@ -1377,15 +1991,222 @@ pub fn run() {
     let hotkey = RegisteredHotkey::new(event_loop.create_proxy());
     let spec = st.hotkey.clone();
     let pet = Pet::new(st);
-    let mut app = PortableApp::new(pet, rx, suppress, capture_flag, hotkey, String::new());
+    #[cfg(windows)]
+    {
+        pet.capture_boundary.install(&pet.capture_epoch, super::win_privacy::generation);
+        pet.source_policy.set_generation_reader(super::win_privacy::generation);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pet.capture_boundary.install(&pet.capture_epoch, super::mac_clipboard::generation);
+        pet.source_policy.set_generation_reader(super::mac_clipboard::generation);
+    }
+    spawn_clipboard_watcher(tx, suppress.clone(), pet.capture_epoch.clone(), pet.source_policy.clone(), pet.capture_boundary.clone());
+    let mut app = PortableApp::new(pet, rx, suppress, hotkey, String::new());
     app.apply_new_hotkey(&spec);
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + TICK));
     let _ = event_loop.run_app(&mut app);
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "x11_input_tests.rs"]
+mod x11_input_tests;
+
 #[cfg(test)]
 mod paste_tests {
     use super::*;
+
+    #[test]
+    fn numpad_navigation_respects_the_logical_key_and_num_lock() {
+        use winit::keyboard::{Key, NamedKey};
+        for (code, logical, want) in [
+            (KeyCode::Numpad2, NamedKey::ArrowDown, NavKey::Down),
+            (KeyCode::Numpad8, NamedKey::ArrowUp, NavKey::Up),
+            (KeyCode::Numpad4, NamedKey::ArrowLeft, NavKey::Left),
+            (KeyCode::Numpad6, NamedKey::ArrowRight, NavKey::Right),
+            (KeyCode::Numpad7, NamedKey::Home, NavKey::Home),
+            (KeyCode::Numpad1, NamedKey::End, NavKey::End),
+        ] {
+            assert!(nav_from_key_parts(PhysicalKey::Code(code), &Key::Named(logical), false, false, false, false) == Some(want));
+        }
+        assert!(nav_from_key_parts(PhysicalKey::Code(KeyCode::Numpad2), &Key::Character("2".into()), false, false, false, false).is_none());
+    }
+
+    #[test]
+    fn restored_source_cannot_retroactively_allow_an_unpolled_private_generation() {
+        use std::sync::atomic::AtomicIsize;
+        let policy = crate::capture_policy::SourcePolicy::new(&["Writer".into()]);
+        let sequence = Arc::new(AtomicIsize::new(11));
+        let reader = sequence.clone();
+        policy.set_generation_reader(move || reader.load(Ordering::Acquire));
+        // No watcher snapshot exists yet for 11; restoration must remember it.
+        policy.update("Writer", &[]);
+        assert!(!policy.snapshot_for(11).allows(Some("Writer")));
+        assert!(policy.snapshot_for(11).allows(Some("Mail")), "unrelated sources remain eligible");
+        assert!(policy.snapshot_for(12).allows(Some("Writer")), "a genuinely new copy is allowed");
+        // Repeated changes at one generation must not erase its earlier restriction.
+        policy.update("Mail", &["Mail".into()]);
+        policy.update("Mail", &[]);
+        assert!(!policy.snapshot_for(11).allows(Some("Writer")));
+        assert!(!policy.snapshot_for(11).allows(Some("Mail")));
+    }
+
+    #[test]
+    fn action_cutover_rejects_old_generation_and_accepts_first_new_copy_once() {
+        let policy = crate::capture_policy::SourcePolicy::new(&[]);
+        let mut poll = GenerationPoll::default();
+        poll.reset_at(10);
+        assert!(poll.poll::<()>(10, policy.snapshot(), |_| panic!("old clipboard resurrected")).is_none());
+        assert!(poll.poll::<()>(11, policy.snapshot(), |_| Err(())).is_none());
+        poll.reset_at(11); // Delete/pause/resume invalidates the locked old observation.
+        assert!(poll.poll::<()>(11, policy.snapshot(), |_| panic!("deleted copy read again")).is_none());
+        let (text, _) = poll.poll(12, policy.snapshot(), |_| Ok(Some("fresh after action"))).unwrap();
+        assert_eq!(text, "fresh after action");
+        assert!(poll.poll::<()>(12, policy.snapshot(), |_| panic!("handled twice")).is_none());
+    }
+
+    #[test]
+    fn modified_or_repeated_local_commands_do_not_change_preferences() {
+        for code in [KeyCode::KeyR, KeyCode::KeyE, KeyCode::KeyA, KeyCode::KeyQ] {
+            assert_eq!(local_command(code, ModifiersState::empty(), false), Some(code));
+            for mods in [ModifiersState::CONTROL, ModifiersState::SHIFT, ModifiersState::ALT, ModifiersState::SUPER] {
+                assert!(local_command(code, mods, false).is_none(), "modified {code:?}: {mods:?}");
+            }
+            assert!(local_command(code, ModifiersState::empty(), true).is_none(), "held {code:?}");
+        }
+    }
+    #[test]
+    fn excluded_payload_never_reads_and_pending_source_stays_revoked_after_restore() {
+        let mut pet = Pet::new(Persist::default());
+        pet.clips = crate::clipboard::ClipStore::default();
+        let policy = pet.source_policy.clone();
+        let pending = |source: &str| {
+            let snapshot = policy.snapshot();
+            snapshot.allows(Some(source)).then(|| ClipCapture {
+                capture_epoch: 0, source: Some(source.into()), text: format!("synthetic {source}"), formats: None, policy: snapshot,
+            })
+        };
+        let old = pending("Editor").unwrap();
+        let unrelated = pending("Mail").unwrap();
+        let toggle = crate::menu::MenuAction::ToggleExcludedSource("EDITOR".into());
+        pet.apply_menu_action(toggle.clone());
+        let before_source_lookup = policy.snapshot();
+        assert!(pending("editor").is_none());
+        pet.apply_menu_action(toggle);
+        assert!(!before_source_lookup.allows(Some("editor")), "lookup delayed across restore must skip the payload");
+        old.deliver(&mut pet);
+        assert!(pet.clips.is_empty());
+        unrelated.deliver(&mut pet);
+        assert_eq!(pet.clips.len(), 1);
+        pending("Editor").unwrap().deliver(&mut pet);
+        assert_eq!(pet.clips.len(), 2);
+    }
+
+    #[test]
+    fn privacy_two_capture_gestures_before_frame_invalidate_event() {
+        let mut p = Pet::new(Persist::default());
+        let watcher = p.capture_epoch.clone();
+        let pending = watcher.load(Ordering::Acquire);
+        p.apply_menu_action(crate::menu::MenuAction::ToggleCapture);
+        assert_eq!(watcher.load(Ordering::Acquire), pending + 1);
+        p.apply_menu_action(crate::menu::MenuAction::ToggleCapture);
+        assert_eq!(watcher.load(Ordering::Acquire), pending + 2);
+    }
+
+    #[test]
+    fn privacy_unrelated_read_does_not_acknowledge_later_self_copy() {
+        let mut marker = Some(10);
+        assert!(!consume_self_copy(&mut marker, Some(9)));
+        assert!(consume_self_copy(&mut marker, Some(10)));
+        assert!(!consume_self_copy(&mut marker, Some(10)));
+    }
+
+    #[test]
+    fn superseded_self_write_does_not_suppress_later_external_same_text() {
+        let mut marker = Some(10);
+        // Own Y at 10 was superseded by external X at 11 and external Y at 12.
+        assert!(!consume_self_copy(&mut marker, Some(11)));
+        assert!(!consume_self_copy(&mut marker, Some(12)));
+        assert!(!consume_self_copy(&mut marker, None));
+    }
+
+    #[test]
+    fn older_inflight_same_text_does_not_clear_newer_own_write() {
+        let mut marker = Some(10);
+        // Text is Y in both observations. Only generation 10 is our write.
+        assert!(!consume_self_copy(&mut marker, Some(9)));
+        assert!(consume_self_copy(&mut marker, Some(10)));
+    }
+
+    #[test]
+    fn privacy_locked_generation_keeps_its_source_epoch_through_retries() {
+        use crate::capture_policy::SourcePolicy;
+        let editor = Some("Editor");
+        let blocked = vec!["editor".into()];
+        let policy = SourcePolicy::new(&blocked);
+        let mut poll = GenerationPoll::default();
+        assert!(poll.poll::<()>(4, policy.snapshot(), |_| panic!("initial baseline")).is_none());
+        assert!(poll.poll::<()>(5, policy.snapshot(), |_| Err(())).is_none());
+        policy.update("editor", &[]);
+        assert!(poll.poll::<()>(5, policy.snapshot(), |_| Err(())).is_none());
+        let mut payload_reads = 0;
+        let old = poll.poll(5, policy.snapshot(), |s| Ok(s.allows(editor).then(|| {
+            payload_reads += 1;
+            "old payload"
+        })));
+        assert_eq!(payload_reads, 0, "excluded bytes must never be read");
+        assert!(old.is_none(), "restoration must never authorize the locked generation");
+        assert!(poll.pending.is_none());
+        assert!(poll.poll::<()>(5, policy.snapshot(), |_| panic!("handled twice")).is_none());
+        let (fresh, snapshot) = poll.poll(6, policy.snapshot(), |s| Ok(s.allows(editor).then_some("new payload"))).unwrap();
+        assert_eq!(fresh, "new payload");
+        assert!(snapshot.allows(editor));
+    }
+
+    #[test]
+    fn privacy_pending_generation_handles_supersession_and_pause_resync() {
+        use crate::capture_policy::SourcePolicy;
+        let policy = SourcePolicy::new(&[]);
+        let mut poll = GenerationPoll::default();
+        assert!(poll.poll::<()>(1, policy.snapshot(), |_| panic!("baseline")).is_none());
+        assert!(poll.poll::<()>(2, policy.snapshot(), |_| Err(())).is_none());
+        policy.update("Editor", &["editor".into()]);
+        policy.update("Editor", &[]);
+        let (_, original) = poll.poll(2, policy.snapshot(), |s| Ok(s.allows(Some("Mail")).then_some(()))).unwrap();
+        assert!(!original.allows(Some("Editor")), "UI delivery must use the original epoch");
+        assert!(poll.poll::<()>(3, policy.snapshot(), |_| Err(())).is_none());
+        policy.update("Editor", &["editor".into()]);
+        policy.update("Editor", &[]);
+        assert!(poll.poll(4, policy.snapshot(), |s| Ok(s.allows(Some("Editor")).then_some(()))).is_some(),
+            "a newer generation supersedes a busy generation");
+        assert!(poll.poll::<()>(5, policy.snapshot(), |_| Err(())).is_none());
+        poll = GenerationPoll::default(); // The watcher drops pending reads on each pause/resume epoch change.
+        assert!(poll.poll::<()>(5, policy.snapshot(), |_| panic!("must resync silently")).is_none());
+        assert!(poll.poll(6, policy.snapshot(), |_| Ok(Some(()))).is_some());
+    }
+
+    #[test]
+    fn x11_same_text_from_another_owner_reaches_history() {
+        let mut marker = Some(17);
+        let mut last = None;
+        let mut baseline = false;
+        for owner in [17, 23] {
+            let text = stable_text(&mut last, &mut baseline, Some(owner), Some(owner), Some("Y".into()));
+            assert_eq!(text.as_deref(), Some("Y"));
+            assert_eq!(consume_self_copy(&mut marker, Some(owner as isize)), owner == 17);
+        }
+        assert!(!consume_self_copy(&mut None, None));
+    }
+
+    #[test]
+    fn privacy_unstable_x11_owner_does_not_emit_or_update_baseline() {
+        let mut last = Some((Some(1), "old".into()));
+        let mut baseline = false;
+        assert!(stable_text(&mut last, &mut baseline, Some(1), Some(2), Some("secret".into())).is_none());
+        assert_eq!(last.as_ref().map(|(_, text)| text.as_str()), Some("old"));
+        assert_eq!(stable_text(&mut last, &mut baseline, Some(2), Some(2), Some("secret".into())).as_deref(), Some("secret"));
+    }
+
     #[test]
     fn synthesized_paste_clears_hotkey_modifiers_before_clean_paste() {
         use rdev::{EventType::*, Key::*};

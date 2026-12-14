@@ -5,6 +5,14 @@ use tiny_skia::{FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
 pub const FRAME_COUNT: usize = 20;
 pub const FRAME_W: u32 = 240;
 pub const FRAME_H: u32 = 180;
+#[cfg(test)]
+thread_local! {
+    static PNG_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn png_decode_count() -> usize {
+    PNG_DECODES.with(std::cell::Cell::get)
+}
 pub struct CatArt {
     frames: Vec<Pixmap>,
 }
@@ -17,7 +25,7 @@ impl CatArt {
         Self::load_subset(kind, 1)
     }
     pub fn load_preview(kind: CatKind) -> Result<Self, String> {
-        Self::load_subset(kind, 16)
+        Self::load_subset(kind, FRAME_COUNT)
     }
     fn load_subset(kind: CatKind, limit: usize) -> Result<Self, String> {
         let bytes: &[u8] = match kind {
@@ -34,10 +42,14 @@ impl CatArt {
             CatKind::RussianBlue => include_bytes!("../assets/cats/russian-blue.png"),
             CatKind::Tuxedo => include_bytes!("../assets/cats/tuxedo.png"),
         };
+        #[cfg(test)]
+        PNG_DECODES.with(|count| count.set(count.get() + 1));
         let atlas = Pixmap::decode_png(bytes).map_err(|error| error.to_string())?;
         let count = (atlas.height() / FRAME_H * 4) as usize;
-        if atlas.width() != 960 || !atlas.height().is_multiple_of(FRAME_H)
-            || !(20..=24).contains(&count) {
+        if atlas.width() != 960
+            || !atlas.height().is_multiple_of(FRAME_H)
+            || !(20..=24).contains(&count)
+        {
             return Err("cat atlas must have 20–24 complete 240×180 frames".into());
         }
         let frames = (0..count.min(limit))
@@ -54,8 +66,12 @@ impl CatArt {
     }
     pub fn hit(&self, frame: usize, x: f32, y: f32) -> bool {
         let y = y - 56.;
-        x >= 0. && y >= 0. && x < FRAME_W as f32 && y < FRAME_H as f32
-            && self.frames[frame.min(self.frames.len()-1)].pixel(x as u32,y as u32)
+        x >= 0.
+            && y >= 0.
+            && x < FRAME_W as f32
+            && y < FRAME_H as f32
+            && self.frames[frame.min(self.frames.len() - 1)]
+                .pixel(x as u32, y as u32)
                 .is_some_and(|pixel| pixel.alpha() > 32)
     }
     pub fn cache_bytes(&self) -> usize {

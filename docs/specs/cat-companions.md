@@ -3,7 +3,7 @@
 All twelve characters are freely selectable from the first launch. Open
 **고양이 선택 / Choose a cat** in the Windows tray/right-click menu or macOS
 context menu. On portable, focus the cat and press `A`. Browse static cards,
-explicitly preview Idle/Copy/Sleep (keys `1`/`2`/`3`), then choose **함께하기 /
+explicitly preview Idle/Copy/Sleep/Petting (keys `1`/`2`/`3`/`4`), then choose **함께하기 /
 Apply** or Enter. Arrow keys browse, Escape closes without applying.
 
 | Character | Distinguishing shape and acting |
@@ -27,6 +27,14 @@ all real cats of a breed behave alike.
 
 ## Quiet events
 
+The labeled **Choose cat / 고양이 선택** and **Clipboard / 클립보드** controls
+remain in the clear top margin while the companion panel is closed. Opening
+either is not petting. First-use guidance explains local click affection and
+dragging. Hover changes only the control's appearance, never wakes the cat or
+creates an idle animation loop. Gallery affection plays once and settles;
+previewing or closing does not apply a different cat. Selected cards and preview
+modes have an outline/underline in addition to color. See [companion UX](companion-ux.md).
+
 Typing, scrolling, other applications' mouse activity and hovering do not
 change the cat or wake it. No input counts, activity statistics, XP or levels
 are collected. Local down/up on the visible silhouette, with at most3 logical
@@ -48,6 +56,14 @@ pending reaction. Pause or hide cancels the fish, queue, particles and
 compression immediately. Hidden collection does not replay a backlog on reveal.
 The pause badge is a separate functional state, independent of sleeping.
 
+Rapid Ctrl+C is handled through accepted clipboard notifications, without
+observing keystrokes or storing input counts. A new capture does not restart or
+replace the running animation; it replaces the pending badge with the latest
+source. Once a burst stops, at most the current cycle's remainder and one final
+cycle remain (up to about 2.4 seconds for copy motion across the twelve cats,
+excluding a separately requested local affection). History capture and its
+normal deduplication/retention limits remain independent of decorative omission.
+
 ## Persistence and performance
 
 The stable string `cat_kind` defaults to `ragdoll` when missing, unknown or
@@ -56,8 +72,8 @@ tags and AI projects retain their separate stores. Legacy sound mode 2 becomes
 event sounds only. Accessories and level unlocks are removed.
 
 Only one detailed twenty-frame 240×180 cache is retained (3,456,000 bytes /
-3.30MiB). The gallery temporarily adds static thumbnails (419,904 bytes) and one
-reduced preview (691,200 bytes). Atlas decoding happens during selection, never
+3.30MiB). The gallery temporarily adds static thumbnails (331,776 bytes) and one
+reduced twenty-frame preview (864,000 bytes, including four affection poses). Atlas decoding happens during selection, never
 per animation frame; a ready replacement swaps with the old cache. Source PNG
 and replacement decoding temporarily need additional memory. There are no
 per-breed global caches or runtime asset downloads.

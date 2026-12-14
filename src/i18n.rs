@@ -42,9 +42,132 @@ impl Lang {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum AccessibilityText {
+    Copy,
+    PetCat,
+    ScrollHistory,
+    KeyboardMode,
+    More,
+    PasteText,
+    Delete,
+    Tags,
+    Search,
+    SourceAll,
+    ListView,
+    CardView,
+    Companion,
+    Undo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppManagerText {
+    Title,
+    Add,
+    Refresh,
+    Back,
+    Search,
+    Empty,
+    PickerEmpty,
+    Loading,
+    Failed,
+    Collect,
+    DontCollect,
+    Undo,
+    Hint,
+    PickerHint,
+    ExclusionLimit,
+    MetadataLimit,
+    Close,
+}
+pub fn app_manager(lang: Lang, key: AppManagerText) -> &'static str {
+    use AppManagerText::*;
+    let pair = match key {
+        Title => ("App copy capture", "앱별 복사 수집"),
+        Add => ("Add app", "앱 추가"),
+        Refresh => ("Refresh", "새로고침"),
+        Back => ("Back", "뒤로"),
+        Search => ("Search apps", "앱 검색"),
+        Empty => (
+            "Add an app to manage its future copies.",
+            "앱을 추가해 앞으로의 복사 수집을 관리하세요.",
+        ),
+        PickerEmpty => (
+            "No matching running apps.",
+            "일치하는 실행 중인 앱이 없습니다.",
+        ),
+        Loading => ("Finding running apps…", "실행 중인 앱을 찾는 중…"),
+        Failed => (
+            "App discovery is unavailable. Known apps remain manageable.",
+            "앱 목록을 가져올 수 없습니다. 기존 앱은 계속 관리할 수 있습니다.",
+        ),
+        Collect => ("Collect", "수집함"),
+        DontCollect => ("Don't collect", "수집 안 함"),
+        Undo => ("Undo", "되돌리기"),
+        Hint => (
+            "Changes apply to future copies. Existing history stays.",
+            "앞으로의 복사에 적용됩니다. 기존 기록은 유지됩니다.",
+        ),
+        PickerHint => (
+            "Choose a running app to add it with capture off.",
+            "실행 중인 앱을 선택하면 수집 안 함으로 추가됩니다.",
+        ),
+        ExclusionLimit => (
+            "Up to 128 apps can have capture turned off.",
+            "수집을 끌 수 있는 앱은 최대 128개입니다.",
+        ),
+        MetadataLimit => (
+            "The managed app list is full.",
+            "관리 중인 앱 목록이 가득 찼습니다.",
+        ),
+        Close => ("Close", "닫기"),
+    };
+    match lang {
+        Lang::En => pair.0,
+        Lang::Ko => pair.1,
+    }
+}
+pub fn source_capture_action(lang: Lang, enabled: bool) -> &'static str {
+    app_manager(
+        lang,
+        if enabled {
+            AppManagerText::Collect
+        } else {
+            AppManagerText::DontCollect
+        },
+    )
+}
+pub fn accessibility(lang: Lang, text: AccessibilityText) -> &'static str {
+    use AccessibilityText::*;
+    let (en, ko) = match text {
+        Copy => ("Copy clip", "클립 복사"),
+        PetCat => ("Pet the cat", "고양이 쓰다듬기"),
+        ScrollHistory => ("Scroll clipboard history", "클립보드 기록 스크롤"),
+        KeyboardMode => (
+            "Ctrl+F6 controls · Tab/Shift+Tab moves focus · Enter activates · Esc exits",
+            "Ctrl+F6 컨트롤 탐색 · Tab/Shift+Tab 초점 이동 · Enter 실행 · Esc 종료",
+        ),
+        More => ("More actions", "추가 동작"),
+        PasteText => ("Paste as plain text", "일반 텍스트로 붙여넣기"),
+        Delete => ("Delete clip", "클립 삭제"),
+        Tags => ("Edit tags", "태그 편집"),
+        Search => ("Search clipboard history", "클립보드 기록 검색"),
+        SourceAll => ("All sources", "모든 앱"),
+        ListView => ("List view", "목록 보기"),
+        CardView => ("Card view", "카드 보기"),
+        Companion => ("ClipCat companion", "ClipCat 고양이 동반자"),
+        Undo => ("Undo deletion", "삭제 취소"),
+    };
+    match lang {
+        Lang::En => en,
+        Lang::Ko => ko,
+    }
+}
+
 /// Every fixed UI string. Formatted strings get helper fns below.
 #[derive(Clone, Copy)]
 pub enum Msg {
+    MenuAppCapture,
     // tray menu (native backend)
     MenuCapturePause,
     MenuSize,
@@ -89,10 +212,20 @@ pub enum Msg {
     ToastTagsInvalid,
     PanelEmpty,
     PanelNoMatch,
+    CompanionChoose,
+    CompanionClipboard,
+    CompanionGuide,
+    EmptyHelp,
+    NoMatchHelp,
+    PausedEmpty,
+    PausedHelp,
     FooterKeys,
     MenuAutoClose,
     MenuPasteOnSelect,
     ToastCopied,
+    OutputPreparing,
+    OutputCancelled,
+    OutputFailed,
     ToastPasteOn,
     ToastPasteOff,
     ToastDeleted,
@@ -129,6 +262,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
     use Msg::*;
     match (msg, lang) {
         (MenuCapturePause, Lang::En) => "Pause clip capture",
+        (MenuAppCapture, Lang::En) => "App copy capture",
+        (MenuAppCapture, Lang::Ko) => "앱별 복사 수집",
         (MenuCapturePause, Lang::Ko) => "클립 수집 일시정지",
         (MenuSize, Lang::En) => "Size",
         (MenuSize, Lang::Ko) => "크기",
@@ -210,18 +345,38 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         (PanelEmpty, Lang::Ko) => "복사하면 여기에 쌓여요!",
         (PanelNoMatch, Lang::En) => "No matching clips",
         (PanelNoMatch, Lang::Ko) => "검색 결과가 없어요",
-        (FooterKeys, Lang::En) => "^T TAGS | ENTER COPY | ^ENTER TEXT | ^0-9 QUICK | DEL DELETE | ^Z UNDO | ^P PIN | TAB APP",
-        (FooterKeys, Lang::Ko) => "^T 태그 | Enter 복사 | ^Enter 텍스트 | ^0-9 바로 복사 | Del 삭제 | ^Z 복구 | ^P 고정 | Tab 앱별",
+        (CompanionChoose, Lang::En) => "Choose cat",
+        (CompanionChoose, Lang::Ko) => "고양이 선택",
+        (CompanionClipboard, Lang::En) => "Clipboard",
+        (CompanionClipboard, Lang::Ko) => "클립보드",
+        (CompanionGuide, Lang::En) => "Click to pet · Drag to move",
+        (CompanionGuide, Lang::Ko) => "클릭으로 교감 · 드래그로 이동",
+        (EmptyHelp, Lang::En) => "Copy text in another app to start.",
+        (EmptyHelp, Lang::Ko) => "다른 앱에서 텍스트를 복사해 보세요.",
+        (NoMatchHelp, Lang::En) => "Esc clears search and app filters.",
+        (NoMatchHelp, Lang::Ko) => "Esc로 검색과 앱 필터를 해제하세요.",
+        (PausedEmpty, Lang::En) => "Clipboard capture is paused",
+        (PausedEmpty, Lang::Ko) => "클립 수집을 잠시 멈췄어요",
+        (PausedHelp, Lang::En) => "Use Resume above to collect new clips.",
+        (PausedHelp, Lang::Ko) => "상단 재개 버튼으로 수집을 시작하세요.",
+        (FooterKeys, Lang::En) => "^F6 CONTROLS | ^T TAGS | ENTER COPY | ^ENTER TEXT | ^0-9 QUICK | DEL DELETE | ^Z UNDO | ^P PIN | TAB APP",
+        (FooterKeys, Lang::Ko) => "^F6 컨트롤 탐색 | ^T 태그 | Enter 복사 | ^Enter 텍스트 | ^0-9 바로 복사 | Del 삭제 | ^Z 복구 | ^P 고정 | Tab 앱별",
         (MenuAutoClose, Lang::En) => "Close panel after copy",
         (MenuAutoClose, Lang::Ko) => "복사 후 패널 자동 닫기",
-        (MenuPasteOnSelect, Lang::En) => "Paste on select",
-        (MenuPasteOnSelect, Lang::Ko) => "선택 시 바로 붙여넣기",
+        (MenuPasteOnSelect, Lang::En) => "Embedded panel: paste on select",
+        (MenuPasteOnSelect, Lang::Ko) => "내장 패널: 선택 시 바로 붙여넣기",
         (ToastCopied, Lang::En) => "COPIED!",
         (ToastCopied, Lang::Ko) => "복사됨!",
-        (ToastPasteOn, Lang::En) => "AUTO-PASTE ON",
-        (ToastPasteOn, Lang::Ko) => "선택 시 붙여넣기 켜짐",
-        (ToastPasteOff, Lang::En) => "AUTO-PASTE OFF",
-        (ToastPasteOff, Lang::Ko) => "선택 시 붙여넣기 꺼짐",
+        (OutputPreparing, Lang::En) => "Preparing image…",
+        (OutputPreparing, Lang::Ko) => "이미지 준비 중…",
+        (OutputCancelled, Lang::En) => "Image output cancelled: clipboard or destination changed",
+        (OutputCancelled, Lang::Ko) => "클립보드 또는 대상이 바뀌어 이미지 출력을 취소했어요",
+        (OutputFailed, Lang::En) => "Could not prepare image. Try again.",
+        (OutputFailed, Lang::Ko) => "이미지를 준비하지 못했어요. 다시 시도해 주세요",
+        (ToastPasteOn, Lang::En) => "EMBEDDED AUTO-PASTE ON",
+        (ToastPasteOn, Lang::Ko) => "내장 패널 자동 붙여넣기 켜짐",
+        (ToastPasteOff, Lang::En) => "EMBEDDED AUTO-PASTE OFF",
+        (ToastPasteOff, Lang::Ko) => "내장 패널 자동 붙여넣기 꺼짐",
         (ToastDeleted, Lang::En) => "DELETED - CTRL+Z TO UNDO",
         (ToastDeleted, Lang::Ko) => "삭제됨 - Ctrl+Z로 복구",
         (ToastRestored, Lang::En) => "RESTORED!",
@@ -267,7 +422,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         (ToastUpdateFailed, Lang::En) => "UPDATE FAILED",
         (ToastUpdateFailed, Lang::Ko) => "업데이트 실패",
         (ToastHotkeyFailed, Lang::En) => "MIDDLE CLICK · HOTKEY UNAVAILABLE",
-        (ToastHotkeyFailed, Lang::Ko) => "가운데 클릭 · 단축키 오류",
+        (ToastHotkeyFailed, Lang::Ko) => "단축키 사용 불가 · 가운데 클릭",
     }
 }
 
@@ -286,8 +441,22 @@ pub fn menu_clipboard(lang: Lang, hotkey: &str) -> String {
 /// cycles to the next preset (see [`crate::hotkey::next_preset`]).
 pub fn menu_hotkey(lang: Lang, hotkey: &str) -> String {
     match lang {
-        Lang::En => format!("Panel hotkey: {hotkey}"),
-        Lang::Ko => format!("패널 단축키: {hotkey}"),
+        Lang::En => format!(
+            "Change panel hotkey: {}",
+            if hotkey.is_empty() {
+                "unavailable"
+            } else {
+                hotkey
+            }
+        ),
+        Lang::Ko => format!(
+            "패널 단축키 변경: {}",
+            if hotkey.is_empty() {
+                "사용 불가"
+            } else {
+                hotkey
+            }
+        ),
     }
 }
 
@@ -384,12 +553,7 @@ pub fn time_ago(lang: Lang, secs: u64) -> String {
 }
 
 /// Body of the native About dialog. `hotkey` is the live panel hotkey label.
-pub fn about_text(
-    lang: Lang,
-    version: &str,
-    hotkey: &str,
-    clips: usize,
-) -> String {
+pub fn about_text(lang: Lang, version: &str, hotkey: &str, clips: usize) -> String {
     match lang {
         Lang::En => format!(
             "ClipCat v{version}\n\nA desktop cat that manages your clipboard \
@@ -813,20 +977,124 @@ pub fn cat_persona(lang: Lang, kind: crate::cat::CatKind) -> &'static str {
 
 /// Explicit character-selection controls; character metadata is localized separately.
 #[derive(Clone, Copy)]
-pub enum PickerText { Title, Appearance, Persona, Idle, Copy, Sleep, Apply, Close, Hint, Error }
+pub enum PickerText {
+    Title,
+    Appearance,
+    Persona,
+    Idle,
+    Copy,
+    Sleep,
+    Petting,
+    Apply,
+    Close,
+    Hint,
+    Error,
+}
 pub fn picker(lang: Lang, text: PickerText) -> &'static str {
     use PickerText::*;
     match (text, lang) {
-        (Title, Lang::En) => "Choose a cat", (Title, Lang::Ko) => "고양이 선택",
-        (Appearance, Lang::En) => "Appearance", (Appearance, Lang::Ko) => "외형",
-        (Persona, Lang::En) => "Character", (Persona, Lang::Ko) => "캐릭터 설정",
-        (Idle, Lang::En) => "Idle", (Idle, Lang::Ko) => "평상",
-        (Copy, Lang::En) => "Copy", (Copy, Lang::Ko) => "복사 반응",
-        (Sleep, Lang::En) => "Sleep", (Sleep, Lang::Ko) => "수면",
-        (Apply, Lang::En) => "Choose this cat", (Apply, Lang::Ko) => "함께하기",
-        (Close, Lang::En) => "Close", (Close, Lang::Ko) => "닫기",
-        (Hint, Lang::En) => "All cats are available · Select a card, preview, then apply",
-        (Hint, Lang::Ko) => "모든 고양이 자유 선택 · 카드를 고르고 미리 본 뒤 함께하세요",
-        (Error, Lang::En) => "Could not load this cat", (Error, Lang::Ko) => "고양이를 불러오지 못했습니다",
+        (Title, Lang::En) => "Choose a cat",
+        (Title, Lang::Ko) => "고양이 선택",
+        (Appearance, Lang::En) => "Appearance",
+        (Appearance, Lang::Ko) => "외형",
+        (Persona, Lang::En) => "Character",
+        (Persona, Lang::Ko) => "캐릭터 설정",
+        (Idle, Lang::En) => "Idle",
+        (Idle, Lang::Ko) => "평상",
+        (Copy, Lang::En) => "Copy",
+        (Copy, Lang::Ko) => "복사 반응",
+        (Sleep, Lang::En) => "Sleep",
+        (Sleep, Lang::Ko) => "수면",
+        (Petting, Lang::En) => "Petting",
+        (Petting, Lang::Ko) => "쓰다듬기",
+        (Apply, Lang::En) => "Choose this cat",
+        (Apply, Lang::Ko) => "함께하기",
+        (Close, Lang::En) => "Close",
+        (Close, Lang::Ko) => "닫기",
+        (Hint, Lang::En) => "All cats are free · 1–4 preview · Enter to choose",
+        (Hint, Lang::Ko) => "모든 고양이 자유 선택 · 1–4 미리보기 · Enter로 함께하기",
+        (Error, Lang::En) => "Could not load this cat",
+        (Error, Lang::Ko) => "고양이를 불러오지 못했습니다",
+    }
+}
+
+pub fn retention_label(lang: Lang, days: u16) -> String {
+    match (lang, days) {
+        (Lang::En, 0) => "Unlimited".into(),
+        (Lang::Ko, 0) => "무기한".into(),
+        (Lang::En, 1) => "1 day".into(),
+        (Lang::En, _) => format!("{days} days"),
+        (Lang::Ko, _) => format!("{days}일"),
+    }
+}
+
+pub fn retention_title(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Keep unpinned clips",
+        Lang::Ko => "고정하지 않은 항목 보관 기간",
+    }
+}
+
+pub fn exclusion_title(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Exclude copies from apps",
+        Lang::Ko => "복사 수집에서 제외할 앱",
+    }
+}
+
+pub fn source_status(lang: Lang, name: &str, excluded: bool) -> String {
+    match (lang, excluded) {
+        (Lang::En, true) => format!("{name} · excluded"),
+        (Lang::En, false) => format!("{name} · capture enabled"),
+        (Lang::Ko, true) => format!("{name} · 수집 제외"),
+        (Lang::Ko, false) => format!("{name} · 수집 허용"),
+    }
+}
+
+#[cfg(all(windows, not(feature = "portable")))]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) enum ImageTextMessage {
+    Actions,
+    Busy,
+    Ready,
+    Empty,
+    Unavailable,
+    Failed,
+    Missing,
+    Restricted,
+    Preview,
+    CopySelection,
+    SelectAll,
+}
+#[cfg(all(windows, not(feature = "portable")))]
+pub(crate) fn image_text_message(lang: Lang, msg: ImageTextMessage) -> &'static str {
+    use ImageTextMessage::*;
+    match (lang, msg) {
+        (Lang::En, CopySelection) => "Copy",
+        (Lang::Ko, CopySelection) => "복사",
+        (Lang::En, SelectAll) => "Select all",
+        (Lang::Ko, SelectAll) => "모두 선택",
+        (Lang::En, Preview) => "Recognized image text",
+        (Lang::Ko, Preview) => "인식한 이미지 글자",
+        (Lang::En, Actions) => "F8 Read · F9 Preview · F10 Copy text",
+        (Lang::Ko, Actions) => "F8 인식 · F9 미리보기 · F10 글자 복사",
+        (Lang::En, Busy) => "Reading image text…",
+        (Lang::Ko, Busy) => "이미지 글자를 인식하는 중…",
+        (Lang::En, Ready) => "Image text ready · F9 preview",
+        (Lang::Ko, Ready) => "글자 인식 완료 · F9 미리보기",
+        (Lang::En, Empty) => "No text found · F8 retry",
+        (Lang::Ko, Empty) => "찾은 글자가 없습니다 · F8 재시도",
+        (Lang::En, Unavailable) => {
+            "Windows OCR unavailable. Check installed OCR languages and app package."
+        }
+        (Lang::Ko, Unavailable) => {
+            "Windows 글자 인식을 사용할 수 없습니다. 설치된 인식 언어와 앱 패키지를 확인하세요."
+        }
+        (Lang::En, Failed) => "Image recognition failed · F8 retry",
+        (Lang::Ko, Failed) => "글자 인식 실패 · F8 재시도",
+        (Lang::En, Missing) => "Press F8 to recognize image text first",
+        (Lang::Ko, Missing) => "먼저 F8을 눌러 이미지 글자를 인식하세요",
+        (Lang::En, Restricted) => "Recognition blocked by capture privacy settings",
+        (Lang::Ko, Restricted) => "수집 개인정보 설정으로 글자 인식이 차단되었습니다",
     }
 }
