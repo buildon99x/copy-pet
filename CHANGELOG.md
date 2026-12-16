@@ -16,6 +16,8 @@ versions follow [SemVer](https://semver.org/). Maintenance rules:
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-17
+
 - Ignore modified or repeated local preference shortcuts.
 - Apply clipboard generation cutovers at privacy/history actions so old private copies stay skipped and new permitted copies are not lost before the next poll.
 - Respect Num Lock navigation keys in portable panels while keeping numeric input available.

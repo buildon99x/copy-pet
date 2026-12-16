@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "clipcat"
-version = "2.5.4"
+version = "2.6.0"
 dependencies = [
  "ab_glyph",
  "accesskit",
